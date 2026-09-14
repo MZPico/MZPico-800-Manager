@@ -41,6 +41,7 @@ void main(void) {
   unsigned char val;
   uint8_t c;
 
+  machine_mode_700();
   console_init();
   init_screen();
   draw_main_frame();

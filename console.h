@@ -32,6 +32,7 @@
 #define ATT(front, back) ((front)*16+(back))
 
 void console_init(void);
+void machine_mode_700(void);   // MZ-700 mode + default map (the menu/explorer UI needs it)
 void put_str_xy(uint8_t x, uint8_t y, const char *s);
 void put_str_attr_xy(uint8_t x, uint8_t y, const char *s, uint8_t attr);
 void put_char_attr_xy(uint8_t x, uint8_t y, char c, uint8_t attr);

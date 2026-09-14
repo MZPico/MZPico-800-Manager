@@ -302,6 +302,7 @@ void execute_action_loop(void) {
 }
 
 void main(void) {
+  machine_mode_700();
   title_msg = rom_boot_error();   // before anything touches the stack region
   display_menu();
   execute_action_loop();

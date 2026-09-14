@@ -604,6 +604,28 @@ void get_uppercase_extension(const char* filename, char* extension) {
   *extension = '\0';
 }
 
+// Put the machine into MZ-700 mode with the default memory map - the ROM's
+// own cold-boot sequence (9Z-504M E813: DMD=8, read/write format 1, OUT E4).
+// The ROM shows its IPL menu in MZ-700 text mode whatever the mode switch
+// says, but its relocate-and-execute routine (ECFC, also the end of the
+// SRAM-card boot that starts this program) switches to MZ-800 mode first
+// when the switch is in the 800 position: this program then wrote its text
+// to 0xD000 (plain RAM in 800 mode) and scanned the keyboard through the
+// memory-mapped 8255 at 0xE000 (absent in 800 mode) - a black screen and no
+// keys (Frugal-Board issue #1). Programs launched from here go through ECFC
+// again, so they get the mode the switch asks for.
+void machine_mode_700(void) __naked {
+  __asm
+    ld a, 0x08
+    out (0xce), a        ; GDG DMD: MZ-700 mode
+    ld a, 0x01
+    out (0xcd), a        ; read format
+    out (0xcc), a        ; write format
+    out (0xe4), a        ; default memory map: VRAM D000, ROM E000, mapped ports E000-E00F
+    ret
+  __endasm;
+}
+
 void console_init(void) {
   memset(scan_prev, 0xff, 10);
   memset(scan_last, 0xff, 10);
