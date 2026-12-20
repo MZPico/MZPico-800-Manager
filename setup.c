@@ -2,25 +2,209 @@
 // the embedded @setup program. A separate program (like the explorer) so
 // it can grow towards editing the whole mzpico.ini without costing the
 // boot menu: the firmware keeps only [menu]/[explorer] in RAM, so editing
-// other sections means reading the ini file here and writing back through
-// SETCONFIG. For now: WiFi (WIFISET, WIFISTATUS).
+// other sections means reading the ini file on the card and writing back
+// through SETCONFIG.
+//
+// Screen (explorer style): title bar, a page list on the left, the page on
+// the right, the page's keys in the footer. Cursor up/down picks a page,
+// the letters in the footer act on it, ESC goes back to the boot menu.
 #include <stdint.h>
 #include <string.h>
 
 #include "mz-comm.h"
 #include "console.h"
 
-static void settings_line(uint8_t y, const char *label, const char *value) {
-  put_multi_char_xy(0, y, ' ', 40);
-  put_str_xy(2, y, label);
-  put_str_xy(12, y, value);
+#define ATTR_FRAME 0x05      // black on cyan bars and columns
+#define ATTR_BODY  0x71      // white on blue
+#define ATTR_SEL   0x16      // selected page
+#define ATTR_LABEL 0x61      // cyan labels
+#define LIST_X 1
+#define LIST_W 10
+#define SEP_X 11
+#define PAGE_X 13
+#define PAGE_W 26            // columns 13..38
+
+// ---- small formatting helpers (no printf: ~770 bytes) ----
+
+static char *dec(char *o, uint32_t v) {
+  char b[11];
+  uint8_t i = 0;
+  do { b[i++] = '0' + (char)(v % 10); v /= 10; } while (v);
+  while (i) *o++ = b[--i];
+  *o = 0;
+  return o;
+}
+
+static char *hex2(char *o, uint8_t v) {
+  static const char h[] = "0123456789ABCDEF";
+  *o++ = h[v >> 4]; *o++ = h[v & 15]; *o = 0;
+  return o;
+}
+
+// "512 KB", "1.1 MB", "29.7 GB"
+static char *size_text(char *o, uint32_t kb) {
+  const char *unit = " KB";
+  uint32_t whole = kb, tenth = 0xFF;
+  if (kb >= 1024UL * 1024UL) { whole = kb / (1024UL * 1024UL); tenth = (kb % (1024UL * 1024UL)) * 10 / (1024UL * 1024UL); unit = " GB"; }
+  else if (kb >= 1024) { whole = kb / 1024; tenth = (kb % 1024) * 10 / 1024; unit = " MB"; }
+  o = dec(o, whole);
+  if (tenth != 0xFF) { *o++ = '.'; *o++ = '0' + (char)tenth; }
+  strcpy(o, unit);
+  return o + 3;
+}
+
+static uint32_t le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// ---- frame ----
+
+static void page_clear(void) {
+  uint8_t y;
+  for (y = 2; y < 23; y++) put_multi_char_xy(PAGE_X - 1, y, ' ', PAGE_W + 1);
+}
+
+// label at PAGE_X, value right after it (cut to the panel)
+static void row(uint8_t y, const char *label, const char *value) {
+  char v[PAGE_W + 1];
+  uint8_t ln = strlen(label);
+  put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
+  put_str_attr_xy(PAGE_X, y, label, ATTR_LABEL);
+  strncpy(v, value, PAGE_W - ln); v[PAGE_W - ln] = 0;
+  put_str_xy(PAGE_X + ln, y, v);
+}
+
+static void footer(const char *keys) {
+  put_multi_char_xy(0, 24, ' ', 40);
+  put_multi_attr_xy(0, 24, 0x70, 40);
+  put_str_attr_xy(1, 24, keys, 0x70);
+}
+
+static void draw_frame(void) {
+  uint8_t i;
+  clrscr();
+  border(0x09);
+  put_str_attr_xy(14, 0, "MZPico Setup", 0x70);
+  put_char_attr_xy(13, 0, 0xfe, 0x01);
+  put_char_attr_xy(26, 0, 0xfd, 0x01);
+  for (i = 0; i < 40; i++) {
+    put_char_attr_xy(i, 1, ' ', ATTR_FRAME);
+    put_char_attr_xy(i, 23, ' ', ATTR_FRAME);
+  }
+  for (i = 2; i < 23; i++) {
+    put_char_attr_xy(0, i, ' ', ATTR_FRAME);
+    put_char_attr_xy(SEP_X, i, ' ', ATTR_FRAME);
+    put_char_attr_xy(39, i, ' ', ATTR_FRAME);
+  }
+  put_char_attr_xy(0, 1, 0xfe, 0x51);
+  put_char_attr_xy(39, 1, 0xfd, 0x51);
+  put_char_attr_xy(0, 23, 0xfd, 0x15);
+  put_char_attr_xy(39, 23, 0xfe, 0x15);
+}
+
+// ---- Card page ----
+
+static const char *sd_maker(uint8_t mid) {
+  switch (mid) {
+    case 0x01: return "Panasonic";
+    case 0x02: return "Toshiba";
+    case 0x03: return "SanDisk";
+    case 0x1B: return "Samsung";
+    case 0x1D: return "ADATA";
+    case 0x27: return "Phison";
+    case 0x28: return "Lexar";
+    case 0x31: return "Silicon Power";
+    case 0x41: return "Kingston";
+    case 0x74: return "Transcend";
+    case 0x76: return "Patriot";
+    case 0x82: return "Sony";
+    case 0x9C: return "Angelbird";
+    default:   return 0;
+  }
+}
+
+static void page_card(void) {
+  uint8_t b[64];
+  char line[40];
+  char *o;
+  const char *m;
+  uint8_t i, y = 3;
+  uint32_t up;
+
+  page_clear();
+  if (get_card_info(b)) { row(y, "", error_description); return; }
+
+  // the firmware version (REV text without its "MZPico " prefix)
+  if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
+  row(y++, "Firmware ", strncmp(line, "MZPico ", 7) ? line : line + 7);
+  strcpy(line, (b[1] & 1) ? "Deluxe" : "Frugal");
+  if (b[1] & 0x80) strcat(line, ", Pico W");
+  row(y++, "Board    ", line);
+  o = dec(line, b[2]); strcpy(o, " MB, "); o = dec(o + 5, b[53]); strcpy(o, " MHz");
+  row(y++, "Flash    ", line);
+  o = line;
+  for (i = 4; i < 12; i++) o = hex2(o, b[i]);
+  row(y++, "Pico ID  ", line);
+  up = le32(b + 12);
+  o = line;
+  if (up >= 3600) { o = dec(o, up / 3600); *o++ = 'h'; *o++ = ' '; }
+  o = dec(o, (up / 60) % 60); *o++ = 'm';
+  if (up < 3600) { *o++ = ' '; o = dec(o, up % 60); *o++ = 's'; }
+  *o = 0;
+  row(y++, "Uptime   ", line);
+  size_text(line, le32(b + 16) / 1024);
+  row(y++, "RAM free ", line);
+  row(y++, "Config   ", b[3] == 1 ? "sd:/mzpico.ini" : b[3] == 2 ? "flash:/mzpico.ini" : "none (defaults)");
+
+  y++;
+  o = size_text(line, le32(b + 20)); strcpy(o, ", "); o = size_text(o + 2, le32(b + 24)); strcpy(o, " free");
+  row(y++, "flash:/  ", line);
+  if (!b[28]) { row(y++, "sd:/     ", "no card"); return; }
+  o = size_text(line, le32(b + 30)); strcpy(o, ", "); o = size_text(o + 2, le32(b + 34)); strcpy(o, " free");
+  row(y++, "sd:/     ", line);
+  // card identity from its CID register (fakes copy famous IDs)
+  m = sd_maker(b[38]);
+  if (m) strcpy(line, m); else { strcpy(line, "maker "); hex2(line + 6, b[38]); }
+  strcat(line, " ");
+  o = line + strlen(line);
+  for (i = 41; i < 46; i++) if (b[i] >= 0x20 && b[i] < 0x7f) *o++ = (char)b[i];
+  *o = 0;
+  row(y++, "SD card  ", line);
+  strcpy(line, b[29] == 3 ? "SDHC/XC" : b[29] == 2 ? "SD v2" : b[29] == 1 ? "SD v1" : "unknown");
+  strcat(line, ", rev "); o = line + strlen(line);
+  o = dec(o, b[46] >> 4); *o++ = '.'; dec(o, b[46] & 15);
+  row(y++, "Type     ", line);
+  o = line;
+  for (i = 50; i >= 47; i--) o = hex2(o, b[i]);
+  if (b[51] || b[52]) { strcpy(o, "  "); o = dec(o + 2, 2000 + b[51]); *o++ = '/'; if (b[52] < 10) *o++ = '0'; dec(o, b[52]); }
+  row(y++, "Serial   ", line);
+}
+
+// ---- WiFi page ----
+
+static const char *const wifi_state_text[] = {
+  "starting", "starting", "connecting", "connected", "disconnected", "failed"
+};
+
+static void page_wifi(void) {
+  char line[40];
+  uint8_t st;
+
+  page_clear();
+  get_wifi_ssid(line);
+  row(3, "Network  ", line[0] ? line : "-");
+  st = get_wifi_status();
+  row(4, "State    ", st <= WIFI_STATUS_ERROR ? wifi_state_text[st] : "-");
+  if (wifi_ip_text(line)) strcpy(line, "-");
+  row(5, "IP       ", line);
+  if (st == WIFI_STATUS_CONNECTED) { strcat(line, ":8080"); row(6, "REST API ", line); }
 }
 
 // Network name and password, then the Pico joins that network at once
 // and keeps it in mzpico.ini [cloud]. Waits up to ~60 s for the outcome;
 // ESC stops waiting (the Pico keeps trying). The firmware validates the
 // lengths (SSID 1-32, password 0 or 8-63; empty = open network).
-static void wifi_setup(void) {
+static void wifi_change(void) {
   char ssid[33];
   char pass[64];
   char line[40];
@@ -28,57 +212,72 @@ static void wifi_setup(void) {
 
   get_wifi_ssid(ssid);
   pass[0] = 0;
-  put_str_xy(2, 11, "Network name:");
-  if (!input_line(2, 12, 36, ssid, sizeof(ssid))) return;
-  put_str_xy(2, 14, "Password (none = open network):");
-  if (!input_line(2, 15, 36, pass, sizeof(pass))) return;
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  row(9, "Network name:", "");
+  if (!input_line(PAGE_X, 10, PAGE_W, ssid, sizeof(ssid))) return;
+  row(12, "Password (none = open):", "");
+  if (!input_line(PAGE_X, 13, PAGE_W, pass, sizeof(pass))) return;
   i = wifi_set(ssid, pass);
-  if (i && i != 6) { put_str_xy(2, 17, error_description); wait_key(); return; }
+  if (i && i != 6) { row(15, "", error_description); wait_key(); return; }
   // switched but not written: stays on screen next to the outcome
-  if (i) put_str_xy(2, 18, "Not saved to mzpico.ini");
-  put_str_xy(2, 17, "Connecting...  ESC stops waiting");
+  if (i) row(16, "", "Not saved to mzpico.ini");
+  footer("ESC stop waiting");
+  row(15, "", "Connecting...");
   for (t = 0; t < 240; t++) {          // ~0.25 s per check
     for (i = 0; i < 250; i++) if (inkey() == 0x1b) t = 250;
     st = get_wifi_status();
     // CONNECTED only once the Pico has dropped the old network
     if (st == WIFI_STATUS_ERROR || (st == WIFI_STATUS_CONNECTED && t >= 4)) break;
   }
-  put_multi_char_xy(0, 17, ' ', 40);
-  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line + 14)) {
-    memcpy(line, "Connected, IP ", 14);
-    put_str_xy(2, 17, line);
-  } else put_str_xy(2, 17, st == WIFI_STATUS_ERROR ? "Failed: check name and password" : "Still connecting");
-  put_str_xy(2, 19, "Press any key");
+  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) row(15, "Connected, IP ", line);
+  else row(15, "", st == WIFI_STATUS_ERROR ? "Failed: check name/password" : "Still connecting");
+  footer("any key");
   wait_key();
 }
 
-static const char *const wifi_state_text[] = {
-  "starting", "starting", "connecting", "connected", "disconnected", "failed"
+// ---- pages ----
+
+#define PAGES 2
+static const char *const page_name[PAGES] = { "Card", "WiFi" };
+static const char *const page_keys[PAGES] = {
+  "Up/Dn page   R refresh   ESC menu",
+  "Up/Dn page   W change network   ESC"
 };
 
+static void draw_page(uint8_t p) {
+  if (p == 0) page_card(); else page_wifi();
+  footer(page_keys[p]);
+}
+
+static void draw_list(uint8_t count, uint8_t sel) {
+  uint8_t i;
+  for (i = 0; i < count; i++) {
+    put_multi_char_xy(LIST_X, 3 + i, ' ', LIST_W);
+    put_multi_attr_xy(LIST_X, 3 + i, i == sel ? ATTR_SEL : ATTR_BODY, LIST_W);
+    put_str_xy(LIST_X + 1, 3 + i, page_name[i]);
+  }
+}
+
 void main(void) {
-  char line[40];
-  uint8_t k, st;
+  uint8_t k, sel = 0, count;
 
   machine_mode_700();
   console_init();
-  border(0);
+  // WiFi pages only on WiFi boards
+  k = get_wifi_status();
+  count = (k == WIFI_STATUS_NOT_SUPPORTED || k == 0xFF) ? 1 : PAGES;
+  draw_frame();
+  draw_list(count, sel);
+  draw_page(sel);
   for (;;) {
-    clrscr();
-    put_str_xy(12, 2, "Settings");
-    get_wifi_ssid(line);
-    settings_line(5, "Network:", line[0] ? line : "-");
-    st = get_wifi_status();
-    settings_line(6, "WiFi:", st <= WIFI_STATUS_ERROR ? wifi_state_text[st] : "-");
-    if (wifi_ip_text(line)) strcpy(line, "-");
-    settings_line(7, "IP:", line);
-    put_str_xy(2, 9, "W:WiFi network   ESC:menu");
     k = wait_key();
     if (k == 0x1b) {                   // back to the boot menu
       mount_entry("@menu");
       read_and_execute();
     }
-    if (k == 'W' || k == 'w') wifi_setup();
+    if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
+    if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
+    if (sel == 0 && (k == 'R' || k == 'r')) draw_page(sel);
+    if (sel == 1 && (k == 'W' || k == 'w')) { wifi_change(); draw_page(sel); }
   }
 }
-

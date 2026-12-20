@@ -401,6 +401,19 @@ void get_wifi_ssid(char *out) {
   strcpy(out, (char *)b + 5);
 }
 
+// CARDINFO (MZPico 0.7.0+): the 64-byte card record, layout in the
+// firmware's card_info.hpp; returns 0 and fills b[64]
+uint8_t get_card_info(uint8_t *b) {
+  uint8_t st[4];
+
+  uc_cmd(cmdX_CARDINFO);
+  uc_status4(st);
+  if (check_error(st)) return 1;
+  if (!(st[0] & UC_ST_OUTPUT) || st[2] < 64) { strcpy(error_description, "Needs firmware 0.7.0+"); return 1; }
+  uc_read(b, 64);
+  return 0;
+}
+
 // Largest cloud file loadable right now (bytes); 0 = none or unknown
 uint32_t get_cloud_max(void) {
   uint8_t st[4];

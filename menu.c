@@ -82,13 +82,8 @@ uint8_t execute_monitor(void) __naked {
 
 
 
-// S: the setup program (@setup, embedded like the explorer). Shown on
-// WiFi boards while WiFi is all it configures.
-static uint8_t wifi_board(void) {
-  uint8_t st = get_wifi_status();
-  return st != WIFI_STATUS_NOT_SUPPORTED && st != 0xFF;
-}
-
+// S: the setup program (@setup, embedded like the explorer): card
+// information on every board, WiFi on Pico W boards
 static uint8_t execute_settings(void) {
   return execute_with_mount("@setup");
 }
@@ -244,7 +239,7 @@ void init_menu(void) {
 
   // Settings last, so an ini key_s entry keeps the S key
   for (int i = 0; menu[i].key != 0x00; i++) if (menu[i].key == 'S') return;
-  add_menu_entry('S', "Settings", wifi_board, execute_settings);
+  add_menu_entry('S', "Settings", NULL, execute_settings);
 }
 
 static const char *title_msg;
