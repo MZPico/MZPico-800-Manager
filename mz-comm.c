@@ -405,15 +405,18 @@ void get_wifi_ssid(char *out) {
 // firmware's card_info.hpp; returns 0 and fills b[64]
 uint8_t get_card_info(uint8_t *b) {
   uint8_t st[4];
+  uint8_t r;
 
   uc_cmd(cmdX_CARDINFO);
   uc_status4(st);
-  // older firmware: "Not implemented" (error 1) - say what would help
-  if (check_error(st) == 1 || (!(st[0] & UC_ST_ERROR) && (!(st[0] & UC_ST_OUTPUT) || st[2] < 64))) {
+  r = check_error(st);
+  // older firmware answers "Not implemented" (error 1) or too little:
+  // say what would help; any other failure (ESC = 0xFE) keeps its text
+  if (r == 1 || (!r && (!(st[0] & UC_ST_OUTPUT) || st[2] < 64))) {
     strcpy(error_description, "Needs firmware 0.7.0+");
     return 1;
   }
-  if (st[0] & UC_ST_ERROR) return 1;
+  if (r) return 1;
   uc_read(b, 64);
   return 0;
 }
