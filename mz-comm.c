@@ -321,15 +321,23 @@ uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entr
   return 0;
 }
 
-uint8_t get_wifi_status(void) {
+// WIFISTATUS: state, then (MZPico 0.6.1+) the IPv4 address, then (0.7.0+)
+// the configured SSID, NUL-terminated. Reads up to n bytes into b (fewer
+// from older firmware); returns the state, 0xFF when unavailable.
+static uint8_t wifi_read(uint8_t *b, uint8_t n) {
   uint8_t st[4];
-  uint8_t status;
 
   uc_cmd(cmdX_WIFISTATUS);
   uc_status4(st);
-  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 0xFF;
-  status = uc_rd();
-  return status;
+  if (check_error(st) || !(st[0] & UC_ST_OUTPUT) || !st[2]) return 0xFF;
+  if (n > st[2]) n = st[2];
+  uc_read(b, n);
+  return b[0];
+}
+
+uint8_t get_wifi_status(void) {
+  uint8_t b;
+  return wifi_read(&b, 1);
 }
 
 // Firmware version text from REV, e.g. "MZPico v0.6.1 Deluxe W";
@@ -347,18 +355,23 @@ uint8_t get_fw_version(char *out, uint8_t n) {
   return i == 0;
 }
 
-// IPv4 address behind the WiFi state byte (MZPico 0.6.1+); returns 0
-// and fills ip[4] when connected, nonzero otherwise
+// The card's IPv4 address; returns 0 and fills ip[4] when connected
 uint8_t get_wifi_ip(uint8_t *ip) {
-  uint8_t st[4];
-  uint8_t i;
+  uint8_t b[5];
 
-  uc_cmd(cmdX_WIFISTATUS);
-  uc_status4(st);
-  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 1;
-  if (uc_rd() != WIFI_STATUS_CONNECTED) return 1;
-  for (i = 0; i < 4; i++) ip[i] = uc_rd();
+  b[1] = b[2] = b[3] = b[4] = 0;
+  if (wifi_read(b, 5) != WIFI_STATUS_CONNECTED) return 1;
+  memcpy(ip, b + 1, 4);
   return !(ip[0] | ip[1] | ip[2] | ip[3]);
+}
+
+// The configured SSID (empty when none or older firmware)
+void get_wifi_ssid(char *out) {
+  uint8_t b[5 + 33];
+
+  b[5] = 0; b[sizeof(b) - 1] = 0;
+  wifi_read(b, sizeof(b));
+  strcpy(out, (char *)b + 5);
 }
 
 // Largest cloud file loadable right now (bytes); 0 = none or unknown
@@ -453,6 +466,16 @@ static uint8_t simple_cmd_done(void) {
 
 uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return simple_cmd_done(); }
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
+// WIFISET: the Pico leaves its network and joins this one (empty password
+// = open network), and saves both into [cloud] of the loaded mzpico.ini.
+// Returns the error code: 0 ok, 6 (FatFS) = switched but not saved.
+uint8_t wifi_set(const char *ssid, const char *pass) {
+  uint8_t st[4];
+  uc_cmd(cmdX_WIFISET); uc_wstr(ssid); uc_wstr(pass);
+  uc_status4(st);
+  return check_error(st);
+}
+
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }

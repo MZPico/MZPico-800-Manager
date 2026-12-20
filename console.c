@@ -543,21 +543,42 @@ void key_release(void) {
   do { inkey(); } while (key_any || scan_stable);
 }
 
+// Sharp-ASCII 0x90..0xC0 -> ASCII (mz800emu sharpmz_ascii), case swapped:
+// the ROM decodes SHIFT+letter as Sharp lowercase, which the editor types
+// as uppercase (plain letters come as ASCII uppercase and become lowercase)
+static const char sharp_hi[49] = {
+  '_', 0,  'E', 0,  '~', 0,  'T', 'G', 'H', 0,  'B', 'X', 'D', 'R', 'P', 'C',
+  'Q', 'A', 'Z', 'W', 'S', 'U', 'I', 0,  0,  'K', 'F', 'V', 0,  0,  0,  'J',
+  'N', 0,  0,  'M', 0,  0,  0,  'O', 'L', 0,  0,  0,  0,  'Y', '{', 0,  '|'
+};
+
+// A key from inkey() as printable ASCII, 0 when it has none
+static uint8_t key_ascii(uint8_t k) {
+  if (k >= 'A' && k <= 'Z') return k ^ 0x20;
+  if (k >= 0x20 && k <= 0x5d) return k;
+  if (k == 0x80) return '}';
+  if (k >= 0x90 && k <= 0xc0) return (uint8_t)sharp_hi[k - 0x90];
+  return 0;
+}
+
 // Line editor at (x,y), width w: edits buf (max chars incl. NUL) with a
 // cursor: left/right move, HOME to the start, CLR empties, DEL deletes the
-// character left of the cursor, INST inserts a space, printable keys insert.
+// character left of the cursor, INST inserts a space, printable keys insert
+// (letters lowercase, SHIFT = uppercase). Text longer than w scrolls.
 // CR accepts (returns 1), ESC cancels (0). Sharp ASCII control codes.
 uint8_t input_line(uint8_t x, uint8_t y, uint8_t w, char *buf, uint8_t max) {
-  uint8_t k, i, n = strlen(buf), c = n;
+  uint8_t k, i, n = strlen(buf), c = n, off, done = 0;
   key_release();
   for (;;) {
+    off = c >= w ? c - w + 1 : 0;
     put_multi_char_xy(x, y, ' ', w);
     put_multi_attr_xy(x, y, 0x70, w);
-    put_str_xy(x, y, buf);
-    if (c < w) put_char_attr_xy(x + c, y, c < n ? buf[c] : ' ', 0x16);
+    for (i = 0; i < w && off + i < n; i++) put_char_attr_xy(x + i, y, buf[off + i], 0x70);
+    if (done) return done & 1;                                     // redrawn without the cursor
+    put_char_attr_xy(x + c - off, y, c < n ? buf[c] : ' ', 0x16);
     while (!(k = inkey()));
-    if (k == 0x0d || k == 0x0a) return 1;
-    if (k == 0x1b) return 0;
+    if (k == 0x0d || k == 0x0a) { done = 1; continue; }
+    if (k == 0x1b) { done = 2; continue; }
     if (k == 0x14) { if (c) c--; continue; }                       // left
     if (k == 0x13) { if (c < n) c++; continue; }                   // right
     if (k == 0x15) { c = 0; continue; }                            // HOME
@@ -569,10 +590,8 @@ uint8_t input_line(uint8_t x, uint8_t y, uint8_t w, char *buf, uint8_t max) {
       continue;
     }
     if (k == 0x61 || k == 0x18) k = ' ';                           // INST: insert a space
-    if (k >= 0x20 && k < 0x7f) {
-      if (n < max - 1 && n < w) { for (i = n; i > c; i--) buf[i] = buf[i - 1]; buf[c++] = (char)k; buf[++n] = 0; }
-      continue;
-    }
+    k = key_ascii(k);
+    if (k && n < max - 1) { for (i = n; i > c; i--) buf[i] = buf[i - 1]; buf[c++] = (char)k; buf[++n] = 0; }
   }
 }
 
