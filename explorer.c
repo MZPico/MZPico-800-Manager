@@ -70,6 +70,18 @@ void u32toa(uint32_t value, char *str) {
     *str = 0;
 }
 
+// v right-aligned in at least 3 columns (printf's %3d); returns the end.
+// The explorer avoids sprintf: z88dk's printf engine costs ~770 bytes
+// of a memory map with almost none to spare.
+static char *dec3(char *o, uint16_t v) {
+  char n[6];
+  uint8_t l;
+  u32toa(v, n);
+  for (l = strlen(n); l < 3; l++) *o++ = ' ';
+  strcpy(o, n);
+  return o + strlen(n);
+}
+
 void display_item(uint16_t index, uint8_t screen_line) {
     DIR_ENTRY *entry = &entries[index];
     char fileinfo[40];
@@ -158,12 +170,17 @@ void deselect_file(void) {
 // the listing after an overlay)
 void draw_selection(void) {
     uint16_t new_line = file_selected - file_offset + 2;
-    char buff[10];
+    char buff[14];
+    char *o;
     put_multi_attr_xy(1, new_line, 0x16, 38);
     put_multi_attr_xy(entries[file_selected].isDir ? 2 : 1, new_line, 0x02, search_ln);
     put_char_attr_xy(0, new_line, 0xFC, 0xa5);
     put_char_attr_xy(39, new_line, 0xFA, 0xa5);
-    sprintf(buff, "[%3d/%3d]", file_selected + 1, dir_items);
+    buff[0] = '[';                      // "[%3d/%3d]" without pulling in printf
+    o = dec3(buff + 1, file_selected + 1);
+    *o++ = '/';
+    o = dec3(o, dir_items);
+    *o++ = ']'; *o = 0;
     put_str_xy(1, 23, buff);
 }
 
@@ -910,7 +927,7 @@ void toggle_show_all(void) {
 void refresh_device(void) {
   deselect_file();
   clear_message();
-  sprintf(path, "%s:/", devices[device_selected].name);
+  strcpy(path, devices[device_selected].name); strcat(path, ":/");
   strncpy(st.last_path, path, sizeof(st.last_path) - 1);
   st.last_file[0] = 0;
   save_state();
