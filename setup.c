@@ -372,17 +372,167 @@ static void wifi_change(void) {
   wait_key();
 }
 
+// ---- Config page: which mzpico.ini, copies, defaults, restart ----
+
+#define cmdX_RESTART    0x91
+#define cmdX_INIDEFAULT 0x94
+
+static uint8_t cfg_used;     // CARDINFO 3: 0 none, 1 sd:/, 2 flash:/
+static uint8_t cfg_files;    // CARDINFO 54: bit0 sd ini, bit1 flash ini, bit2 sd bak, bit3 flash bak
+static uint8_t sd_present;   // CARDINFO 28
+
+static uint8_t config_state(void) {
+  uint8_t b[64];
+  if (get_card_info(b)) return 1;
+  cfg_used = b[3];
+  sd_present = b[28];
+  cfg_files = b[0] >= 2 ? b[54] : 0;
+  return 0;
+}
+
+// volume 1 = sd:, 2 = flash:
+static void cfg_path(char *o, uint8_t v, const char *file) {
+  strcpy(o, v == 1 ? "sd:/" : "flash:/");
+  strcat(o, file);
+}
+
+static uint8_t other_vol(void) { return cfg_used == 1 ? 2 : 1; }
+static uint8_t can_copy(void) { return cfg_used && (other_vol() == 2 || sd_present); }
+static uint8_t has_backup(void) { return cfg_used && (cfg_files & (cfg_used == 1 ? 4 : 8)); }
+
+static const char *files_text(uint8_t ini, uint8_t bak) {
+  if (ini && bak) return "mzpico.ini + .bak";
+  if (ini) return "mzpico.ini";
+  if (bak) return "mzpico.bak only";
+  return "-";
+}
+
+static void page_config(void) {
+  page_clear();
+  if (config_state()) { row(3, "", error_description); return; }
+  row(3, "In use   ", cfg_used == 1 ? "sd:/mzpico.ini" : cfg_used == 2 ? "flash:/mzpico.ini" : "none (defaults)");
+  row(4, "sd:/     ", sd_present ? files_text(cfg_files & 1, cfg_files & 4) : "no card");
+  row(5, "flash:/  ", files_text(cfg_files & 2, cfg_files & 8));
+  row(6, "", "Read at start: sd:/ first");
+  if (can_copy()) row(8, "C  ", other_vol() == 1 ? "copy to sd:/" : "copy to flash:/");
+  if (has_backup()) row(9, "B  ", "restore the backup");
+  row(10, "D  ", "default settings");
+  row(11, "X  ", "restart the card");
+  row(13, "", "Changes apply after a restart");
+}
+
+static uint8_t confirm(const char *question) {
+  uint8_t k;
+  row(16, "", question);
+  footer("Y yes   any other key no");
+  k = wait_key();
+  return k == 'Y' || k == 'y';
+}
+
+static void outcome(uint8_t failed, const char *ok_text) {
+  row(17, "", failed ? error_description : ok_text);
+  footer("any key");
+  wait_key();
+}
+
+// The in-use file to the other volume; an existing copy there becomes its
+// mzpico.bak first
+static void config_copy(void) {
+  char src[24], dst[24], bak[24];
+  uint8_t v = other_vol(), r = 0;
+  if (!can_copy() || !confirm(v == 1 ? "Copy it to sd:/? Y/N" : "Copy it to flash:/? Y/N")) return;
+  cfg_path(src, cfg_used, "mzpico.ini");
+  cfg_path(dst, v, "mzpico.ini");
+  cfg_path(bak, v, "mzpico.bak");
+  if (cfg_files & (v == 1 ? 1 : 2)) {
+    fs_unlink(bak);                     // no older backup is fine
+    r = fs_rename(dst, bak);
+  }
+  if (!r) r = copy_file(src, dst);
+  outcome(r, "Copied");
+}
+
+// Swap mzpico.ini and mzpico.bak in the in-use volume (undoable)
+static void config_restore(void) {
+  char ini[24], bak[24], tmp[24];
+  uint8_t r;
+  if (!has_backup() || !confirm("Swap mzpico.ini and .bak? Y/N")) return;
+  cfg_path(ini, cfg_used, "mzpico.ini");
+  cfg_path(bak, cfg_used, "mzpico.bak");
+  cfg_path(tmp, cfg_used, "mzpico.tmp");
+  fs_unlink(tmp);
+  r = fs_rename(ini, tmp);
+  if (!r) r = fs_rename(bak, ini);
+  if (!r) r = fs_rename(tmp, bak);
+  outcome(r, "Swapped: restart to use it");
+}
+
+// The built-in default configuration into the in-use volume (sd:/ when
+// none is in use and a card is present); the current file is kept as .bak
+static void config_defaults(void) {
+  uint8_t st[4];
+  uint8_t v = cfg_used ? cfg_used : (sd_present ? 1 : 2), r;
+  if (!confirm("Default settings? Y/N")) return;
+  uc_cmd(cmdX_INIDEFAULT);
+  uc_wstr(v == 1 ? "sd:" : "flash:");
+  uc_status4(st);
+  r = check_error(st);
+  outcome(r, "Written (old one: .bak)");
+}
+
+// ~2 s at 3.5 MHz without touching any port: 5 x 54600 x 26 T-states
+static void delay_2s(void) __naked {
+  __asm
+    ld c, 5
+_d2_outer:
+    ld de, 54600
+_d2_inner:
+    dec de
+    ld a, d
+    or e
+    jr nz, _d2_inner
+    dec c
+    jr nz, _d2_outer
+    ret
+  __endasm;
+}
+
+// The card flushes, reboots and reads mzpico.ini again; the Z80 keeps
+// running, waits without touching the card, then loads the boot menu
+// from it. If the screen freezes on a Deluxe board, RESET recovers
+// (the card is up by then: an ordinary soft reset).
+static void restart_card(void) {
+  uint8_t st[4];
+  if (!confirm("Restart the card? Y/N")) return;
+  uc_cmd(cmdX_RESTART);
+  uc_status4(st);
+  if (check_error(st)) { outcome(1, ""); return; }
+  row(17, "", "Restarting...");
+  row(18, "", "If this freezes: RESET");
+  footer("");
+  delay_2s();
+  mount_entry("@menu");
+  beep();
+  read_and_execute();
+}
+
 // ---- pages ----
 
-#define PAGES 2
-static const char *const page_name[PAGES] = { "Card", "WiFi" };
+#define PAGES 3
+#define PAGE_CARD 0
+#define PAGE_CONFIG 1
+#define PAGE_WIFI 2              // last: left out on boards without WiFi
+static const char *const page_name[PAGES] = { "Card", "Config", "WiFi" };
 static const char *const page_keys[PAGES] = {
   "Up/Dn page   R refresh   ESC menu",
+  "Up/Dn page   C B D X   ESC menu",
   "Up/Dn page   CR change network   ESC"
 };
 
 static void draw_page(uint8_t p) {
-  if (p == 0) page_card(); else page_wifi();
+  if (p == PAGE_CARD) page_card();
+  else if (p == PAGE_CONFIG) page_config();
+  else page_wifi();
   footer(page_keys[p]);
 }
 
@@ -403,7 +553,7 @@ void main(void) {
   // WiFi pages only on WiFi boards: NOT_SUPPORTED says so; a failed read
   // (0xFF) is not proof, and the WiFi page then just shows "-"
   k = get_wifi_status();
-  count = k == WIFI_STATUS_NOT_SUPPORTED ? 1 : PAGES;
+  count = k == WIFI_STATUS_NOT_SUPPORTED ? PAGES - 1 : PAGES;
   draw_frame();
   draw_list(count, sel);
   draw_page(sel);
@@ -416,7 +566,15 @@ void main(void) {
     }
     if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
     if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
-    if (sel == 0 && (k == 'R' || k == 'r')) draw_page(sel);
-    if (sel == 1 && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
+    if (sel == PAGE_CARD && (k == 'R' || k == 'r')) draw_page(sel);
+    if (sel == PAGE_CONFIG) {
+      if (k == 'C' || k == 'c') config_copy();
+      else if (k == 'B' || k == 'b') config_restore();
+      else if (k == 'D' || k == 'd') config_defaults();
+      else if (k == 'X' || k == 'x') restart_card();
+      else continue;
+      draw_page(sel);
+    }
+    if (sel == PAGE_WIFI && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
   }
 }
