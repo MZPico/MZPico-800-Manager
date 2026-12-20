@@ -407,18 +407,45 @@ static const char *files_text(uint8_t ini, uint8_t bak) {
   return "-";
 }
 
+// Actions of the Config page, in screen order (only the possible ones)
+#define ACT_COPY 0
+#define ACT_RESTORE 1
+#define ACT_DEFAULTS 2
+#define ACT_RESTART 3
+#define ACT_Y 8                  // first action row
+static uint8_t act[4];
+static uint8_t act_n;
+
+static const char *act_text(uint8_t a) {
+  if (a == ACT_COPY) return other_vol() == 1 ? "Copy it to sd:/" : "Copy it to flash:/";
+  if (a == ACT_RESTORE) return "Restore the backup";
+  if (a == ACT_DEFAULTS) return "Default settings";
+  return "Restart the card";
+}
+
+// sel = highlighted action while the page has the cursor, 0xFF = none
+static void draw_actions(uint8_t sel) {
+  uint8_t i;
+  for (i = 0; i < act_n; i++) {
+    row(ACT_Y + i, "", act_text(act[i]));
+    put_multi_attr_xy(PAGE_X, ACT_Y + i, i == sel ? ATTR_SEL : ATTR_BODY, PAGE_W);
+  }
+}
+
 static void page_config(void) {
   page_clear();
+  act_n = 0;
   if (config_state()) { row(3, "", error_description); return; }
   row(3, "In use   ", cfg_used == 1 ? "sd:/mzpico.ini" : cfg_used == 2 ? "flash:/mzpico.ini" : "none (defaults)");
   row(4, "sd:/     ", sd_present ? files_text(cfg_files & 1, cfg_files & 4) : "no card");
   row(5, "flash:/  ", files_text(cfg_files & 2, cfg_files & 8));
   row(6, "", "Read at start: sd:/ first");
-  if (can_copy()) row(8, "C  ", other_vol() == 1 ? "copy to sd:/" : "copy to flash:/");
-  if (has_backup()) row(9, "B  ", "restore the backup");
-  row(10, "D  ", "default settings");
-  row(11, "X  ", "restart the card");
-  row(13, "", "Changes apply after a restart");
+  if (can_copy()) act[act_n++] = ACT_COPY;
+  if (has_backup()) act[act_n++] = ACT_RESTORE;
+  act[act_n++] = ACT_DEFAULTS;
+  act[act_n++] = ACT_RESTART;
+  draw_actions(0xFF);
+  row(ACT_Y + 5, "", "Restart to apply changes");
 }
 
 static uint8_t confirm(const char *question) {
@@ -456,7 +483,7 @@ static void config_copy(void) {
 static void config_restore(void) {
   char ini[24], bak[24], tmp[24];
   uint8_t r;
-  if (!has_backup() || !confirm("Swap mzpico.ini and .bak? Y/N")) return;
+  if (!has_backup() || !confirm("Swap .ini and .bak? Y/N")) return;
   cfg_path(ini, cfg_used, "mzpico.ini");
   cfg_path(bak, cfg_used, "mzpico.bak");
   cfg_path(tmp, cfg_used, "mzpico.tmp");
@@ -516,6 +543,30 @@ static void restart_card(void) {
   read_and_execute();
 }
 
+// CR on the Config page: the cursor moves into the page. Up/Down picks
+// an action, CR runs it (each asks Y/N), ESC returns to the page list.
+static void config_focus(void) {
+  uint8_t k, sel = 0;
+  for (;;) {
+    if (!act_n) return;
+    if (sel >= act_n) sel = act_n - 1;
+    draw_actions(sel);
+    footer("Up/Dn select   CR do it   ESC back");
+    k = wait_key();
+    if (k == 0x1b) return;
+    if (k == 0x12 && sel) sel--;
+    else if (k == 0x11 && sel + 1 < act_n) sel++;
+    else if (k == 0x0d || k == 0x0a) {
+      k = act[sel];
+      if (k == ACT_COPY) config_copy();
+      else if (k == ACT_RESTORE) config_restore();
+      else if (k == ACT_DEFAULTS) config_defaults();
+      else restart_card();
+      page_config();                   // files may have changed
+    }
+  }
+}
+
 // ---- pages ----
 
 #define PAGES 3
@@ -525,7 +576,7 @@ static void restart_card(void) {
 static const char *const page_name[PAGES] = { "Card", "Config", "WiFi" };
 static const char *const page_keys[PAGES] = {
   "Up/Dn page   R refresh   ESC menu",
-  "Up/Dn page   C B D X   ESC menu",
+  "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR change network   ESC"
 };
 
@@ -567,14 +618,7 @@ void main(void) {
     if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
     if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
     if (sel == PAGE_CARD && (k == 'R' || k == 'r')) draw_page(sel);
-    if (sel == PAGE_CONFIG) {
-      if (k == 'C' || k == 'c') config_copy();
-      else if (k == 'B' || k == 'b') config_restore();
-      else if (k == 'D' || k == 'd') config_defaults();
-      else if (k == 'X' || k == 'x') restart_card();
-      else continue;
-      draw_page(sel);
-    }
+    if (sel == PAGE_CONFIG && (k == 0x0d || k == 0x0a)) { config_focus(); draw_page(sel); }
     if (sel == PAGE_WIFI && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
   }
 }
