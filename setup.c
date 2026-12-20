@@ -1410,16 +1410,42 @@ static char *two(char *o, uint8_t v) {
   return o;
 }
 
+// Date then time, then the date again: past midnight between the two
+// reads, the time is read once more (never one day with the other time)
+static uint8_t clock_read(uint8_t *d, uint8_t *t) {
+  uint8_t d2[3];
+  if (rtc_get(cmdRTCGETD, d) || rtc_get(cmdRTCGETT, t) || rtc_get(cmdRTCGETD, d2)) return 1;
+  if (d2[0] != d[0] || d2[1] != d[1] || d2[2] != d[2]) {
+    d[0] = d2[0]; d[1] = d2[1]; d[2] = d2[2];
+    if (rtc_get(cmdRTCGETT, t)) return 1;
+  }
+  return 0;
+}
+
 // "2026-12-20 22:41"; nonzero when the card does not answer
 static uint8_t clock_text(char *o) {
   uint8_t d[3], t[3];
-  if (rtc_get(cmdRTCGETD, d) || rtc_get(cmdRTCGETT, t)) return 1;
+  if (clock_read(d, t)) return 1;
   o = dec(o, 1980 + (uint16_t)d[2]); *o++ = '-';
   o = two(o, d[1]); *o++ = '-';
   o = two(o, d[0]); *o++ = ' ';
   o = two(o, t[0]); *o++ = ':';
   two(o, t[1]);
   return 0;
+}
+
+static uint8_t days_in(uint16_t y, uint8_t m) {
+  if (m == 2) {
+    if (y % 400 == 0) return 29;
+    if (y % 100 == 0) return 28;
+    if (y % 4 == 0) return 29;
+    return 28;
+  }
+  if (m == 4) return 30;
+  if (m == 6) return 30;
+  if (m == 9) return 30;
+  if (m == 11) return 30;
+  return 31;
 }
 
 #define ZONES 12
@@ -1437,14 +1463,22 @@ static const char *const zone_tz[ZONES] = {
 static char clk_tz[64];        // [clock] timezone (empty = the default)
 static char clk_ntp[64];       // [clock] ntp_server (empty = pool.ntp.org)
 static uint8_t clk_w;          // Pico W board: NTP
+static uint8_t clk_ntp_on;     // Pico W and ntp_server is not "off"
+static uint8_t clk_src;        // CARDINFO 56: 0 not set, 1 by hand, 2 NTP (0 when unknown)
+static uint8_t clk_tz_long;    // the timezone value did not fit: not editable here
 
 static void clock_ini(void) {
   uint8_t st[4];
   clk_tz[0] = clk_ntp[0] = 0;
+  clk_tz_long = 0;
   if (ini_open(3, "clock", st)) return;
   while (st[0] & UC_ST_STREAM) {
     uc_read(rec, INI_REC);
-    if (!strcmp((char *)rec, "timezone")) cpy(clk_tz, rec + 32, 63);
+    if (!strcmp((char *)rec, "timezone")) {
+      cpy(clk_tz, rec + 32, 63);
+      // cut by the card (byte 111) or longer than this editor holds
+      if (rec[111] || strlen(clk_tz) >= 63) clk_tz_long = 1;
+    }
     else if (!strcmp((char *)rec, "ntp_server")) cpy(clk_ntp, rec + 32, 63);
     uc_status4(st);
   }
@@ -1475,22 +1509,31 @@ static void page_clock(void) {
   uint8_t b[64];
   char line[40];
   char *o;
-  uint32_t age;
-  uint8_t z;
+  uint32_t age = 0;
+  uint8_t z, ok, bad = 0;
   page_clear();
-  clk_w = !get_card_info(b) && (b[1] & 0x80);
+  // CARDINFO 56: source, 57: seconds since the NTP answer, 61: zone not
+  // understood. A failed read (ESC, error, old firmware): source unknown
+  ok = !get_card_info(b);
+  clk_w = 0; clk_src = 0;
+  if (ok) {
+    if (b[1] & 0x80) clk_w = 1;
+    if (b[0] >= 3) { clk_src = b[56]; age = le32(b + 57); bad = b[61]; }
+  }
   clock_ini();
-  if (clock_text(line)) strcpy(line, "-");
+  clk_ntp_on = 0;
+  if (clk_w && strcmp(clk_ntp, "off")) clk_ntp_on = 1;
+  if (!clk_src || clock_text(line)) strcpy(line, "-");
   line[10] = 0;
   row(3, "Date     ", line);
   row(4, "Time     ", line[0] == '-' ? "-" : line + 11);
   z = zone_index();
-  row(5, "Zone     ", z == ZONES - 1 ? clk_tz : zone_name[z]);
-  // CARDINFO 56: 0 not set, 1 set here (RTCSET), 2 NTP; 57: seconds since
-  if (b[0] < 3 || !b[56]) strcpy(line, "not set");
-  else if (b[56] == 1) strcpy(line, "set by hand");
+  if (clk_tz_long) row(5, "Zone     ", "(too long to show)");
+  else row(5, "Zone     ", z == ZONES - 1 ? clk_tz : zone_name[z]);
+  if (bad) row(8, "", "Zone not understood: CET");
+  if (!clk_src) strcpy(line, "not set");
+  else if (clk_src == 1) strcpy(line, "set by hand");
   else {
-    age = le32(b + 57);
     strcpy(line, "NTP, ");
     if (age < 3600) { o = dec(line + 5, age / 60); strcpy(o, " min ago"); }
     else { o = dec(line + 5, age / 3600); strcpy(o, " h ago"); }
@@ -1499,7 +1542,7 @@ static void page_clock(void) {
   if (clk_w) row(7, "NTP      ", clk_ntp[0] ? clk_ntp : "pool.ntp.org");
   clk_act_n = clk_w ? 3 : 2;
   clock_actions(0xFF);
-  if (!clk_w) row(CLK_ACT_Y + 3, "", "Kept until power-off");
+  if (!clk_ntp_on) row(CLK_ACT_Y + 3, "", "Lost when the card restarts");
 }
 
 static void clock_msg(const char *m) {
@@ -1508,30 +1551,41 @@ static void clock_msg(const char *m) {
   wait_key();
 }
 
+// Digits per field: year 4, then 2 each (no 16-bit wrap)
+static const uint8_t clk_digits[5] = { 4, 2, 2, 2, 2 };
+
 static void clock_set(void) {
   char t[20];
   uint16_t v[5];
-  uint8_t i, n = 0, dig = 0, r;
+  uint8_t i, n = 0, dig = 0, r, bad = 0;
   const char *p;
-  if (clock_text(t)) strcpy(t, "2026-01-01 12:00");
+  if (!clk_src || clock_text(t)) strcpy(t, "2026-01-01 12:00");
   row(16, "", "YYYY-MM-DD HH:MM");
   footer("CR set   ESC cancel");
   if (!input_line(PAGE_X, 17, 16, t, 17)) return;
   for (i = 0; i < 5; i++) v[i] = 0;
   for (p = t; *p && n < 5; p++) {
-    if (*p >= '0' && *p <= '9') { v[n] = v[n] * 10 + (uint16_t)(*p - '0'); dig = 1; }
-    else if (dig) { n++; dig = 0; }
+    if (*p >= '0' && *p <= '9') {
+      dig++;
+      if (dig > clk_digits[n]) bad = 1;
+      else v[n] = v[n] * 10 + (uint16_t)(*p - '0');
+    } else if (dig) { n++; dig = 0; }
   }
   if (dig) n++;
-  if (n != 5 || v[0] < 1980 || v[0] > 2107 || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 ||
-      v[3] > 23 || v[4] > 59) { clock_msg("Not a valid date and time"); return; }
+  if (n != 5) bad = 1;
+  if (v[0] < 1980 || v[0] > 2107) bad = 1;
+  if (v[1] < 1 || v[1] > 12) bad = 1;
+  if (!bad && (v[2] < 1 || v[2] > days_in(v[0], (uint8_t)v[1]))) bad = 1;
+  if (v[3] > 23 || v[4] > 59) bad = 1;
+  if (bad) { clock_msg("Not a valid date and time"); return; }
   r = rtc_set(cmdRTCSETD, (uint8_t)v[2], (uint8_t)v[1], (uint8_t)(v[0] - 1980));
   if (!r) r = rtc_set(cmdRTCSETT, (uint8_t)v[3], (uint8_t)v[4], 0);
-  clock_msg(r ? error_description : (clk_w ? "Set (NTP corrects it)" : "Set"));
+  clock_msg(r ? error_description : (clk_ntp_on ? "Set (NTP corrects it)" : "Set"));
 }
 
 static void zone_pick(void) {
   char tz[64];
+  uint8_t od[3], ot[3];
   uint8_t i, k, cur, sel, r;
   cur = zone_index();
   sel = cur;
@@ -1552,13 +1606,27 @@ static void zone_pick(void) {
     else if (k == 0x0d || k == 0x0a) break;
   }
   if (sel == ZONES - 1) {                   // a raw POSIX TZ string
+    if (clk_tz_long) { row(18, "", "Too long: edit it on a PC"); footer("any key"); wait_key(); return; }
     strcpy(tz, clk_tz);
     row(18, "", "POSIX TZ, e.g. CET-1CEST,...");
     footer("CR ok   ESC cancel   SHIFT uppercase");
     if (!input_line(PAGE_X, 19, PAGE_W, tz, sizeof(tz)) || !tz[0]) return;
   } else strcpy(tz, zone_tz[sel]);
+  // the card keeps UTC: the shown time follows the new zone. A clock set
+  // by hand was most likely set in the old zone - offer to keep its time
+  if (clk_src == 1 && clock_read(od, ot)) clk_src = 0;
   r = set_config("clock", "timezone", tz);
   row(21, "", r ? error_description : "Zone set");
+  if (!r && clk_src == 1) {
+    row(20, "", "Keep the time it showed? Y/N");
+    footer("Y keep   any other key: new zone");
+    k = wait_key();
+    if (k == 'Y' || k == 'y') {
+      r = rtc_set(cmdRTCSETD, od[0], od[1], od[2]);
+      if (!r) r = rtc_set(cmdRTCSETT, ot[0], ot[1], ot[2]);
+      row(21, "", r ? error_description : "Zone set, time kept");
+    }
+  }
   footer("any key");
   wait_key();
 }
