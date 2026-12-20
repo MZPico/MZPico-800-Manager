@@ -113,6 +113,7 @@ uint8_t list_dev(uint16_t *entries_cnt, DEV_ENTRY *entries);
 uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entries);
 uint8_t get_wifi_status(void);
 uint8_t get_wifi_ip(uint8_t *ip);
+uint8_t wifi_ip_text(char *out);                    // "a.b.c.d" (16 bytes); nonzero = not connected
 void get_wifi_ssid(char *out);                      // configured SSID (33 bytes)
 uint8_t wifi_set(const char *ssid, const char *pass); // connect now, save to the ini; 6 = not saved
 uint8_t get_fw_version(char *out, uint8_t n);

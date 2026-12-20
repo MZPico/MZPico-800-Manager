@@ -586,53 +586,6 @@ static const char *tail_of(const char *p, uint8_t n) {
   return l > n ? p + l - n : p;
 }
 
-// The card's IP as text into out (>= 16 chars); nonzero when not connected
-static uint8_t ip_text(char *out) {
-  uint8_t ip[4];
-  uint8_t i;
-  char num[4];
-  out[0] = 0;
-  if (get_wifi_ip(ip)) return 1;
-  for (i = 0; i < 4; i++) { u32toa(ip[i], num); strcat(out, num); if (i < 3) strcat(out, "."); }
-  return 0;
-}
-
-// W in the F1 panel (WiFi boards): network name and password, then the
-// Pico joins that network at once and keeps it in mzpico.ini [cloud].
-// Waits up to ~60 s for the outcome; ESC stops waiting (the Pico keeps
-// trying). The firmware validates the lengths (SSID 1-32, password 0 or
-// 8-63; an empty password is an open network).
-static void wifi_setup(void) {
-  char ssid[33];
-  char pass[64];
-  char line[32];
-  uint8_t i, st = 0xff;
-  uint8_t t;
-
-  get_wifi_ssid(ssid);
-  pass[0] = 0;
-  overlay_open(" WiFi ", " CR ok  ESC ", 9, 15);
-  info_line(10, "", "Network name:");
-  info_line(12, "", "Password (none = open):");
-  if (!input_line(INFO_X + 2, 11, INFO_W - 4, ssid, sizeof(ssid)) ||
-      !input_line(INFO_X + 2, 13, INFO_W - 4, pass, sizeof(pass))) { overlay_close(); return; }
-  i = wifi_set(ssid, pass);
-  if (i && i != 6) { overlay_close(); show_error(error_description); return; }
-  info_line(14, "", i ? "Connecting (not saved)" : "Connecting...");
-  for (t = 0; t < 240; t++) {          // ~0.25 s per check
-    for (i = 0; i < 250; i++) if (inkey() == 0x1b) t = 250;
-    st = get_wifi_status();
-    // CONNECTED only once the Pico has dropped the old network
-    if (st == WIFI_STATUS_ERROR || (st == WIFI_STATUS_CONNECTED && t >= 4)) break;
-  }
-  strcpy(line, "Failed");
-  if (st == WIFI_STATUS_CONNECTED && !ip_text(line + 4)) memcpy(line, "IP: ", 4);
-  else if (st != WIFI_STATUS_ERROR) strcpy(line, "Still connecting");
-  info_line(14, "", line);
-  wait_key();
-  overlay_close();
-}
-
 void show_info(void) {
   char line[40];
   char num[12];
@@ -645,12 +598,12 @@ void show_info(void) {
   uint8_t on_cloud = e && !e->isDir && !strncmp(path, "cloud:", 6);
   // WiFi boards add a line with the card's IP (REST API at :8080)
   uint8_t wifi = wifi_status != WIFI_STATUS_NOT_SUPPORTED && wifi_status != 0xFF;
-  overlay_open(" File info ", on_cloud ? " S save to card  W WiFi  ESC " : (wifi ? " W WiFi  ESC " : " ESC "), 8, wifi ? 18 : 16);
+  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 18 : 16);
   // the firmware version (REV text without its "MZPico " prefix)
   if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
   info_line(wifi ? 17 : 15, "Firmware: ", strncmp(line, "MZPico ", 7) ? line : line + 7);
   if (wifi) {
-    if (ip_text(line)) strcpy(line, "not connected");
+    if (wifi_ip_text(line)) strcpy(line, "not connected");
     info_line(15, "IP: ", line);
     // the largest cloud MZF that fits the Pico's free RAM right now
     u32toa(get_cloud_max(), line); strcat(line, " bytes");
@@ -710,7 +663,6 @@ void show_info(void) {
 
   i = wait_key();
   overlay_close();
-  if (wifi && (i == 'W' || i == 'w')) { wifi_setup(); return; }
   if (on_cloud && (i == 'S' || i == 's')) {
     char full[160];
     char dst[48];

@@ -380,6 +380,18 @@ uint8_t get_wifi_ip(uint8_t *ip) {
   return !(ip[0] | ip[1] | ip[2] | ip[3]);
 }
 
+// The card's IP as text (out >= 16 chars); nonzero when not connected
+uint8_t wifi_ip_text(char *out) {
+  uint8_t ip[4];
+  uint8_t i;
+  char *o = out;
+  out[0] = 0;
+  if (get_wifi_ip(ip)) return 1;
+  for (i = 0; i < 4; i++) { o = u8dec(o, ip[i]); if (i < 3) *o++ = '.'; }
+  *o = 0;
+  return 0;
+}
+
 // The configured SSID (empty when none or older firmware)
 void get_wifi_ssid(char *out) {
   uint8_t b[5 + 33];
