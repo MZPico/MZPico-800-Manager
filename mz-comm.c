@@ -336,7 +336,7 @@ uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entr
   return 0;
 }
 
-// WIFISTATUS: state, then (MZPico 0.6.1+) the IPv4 address, then (0.7.0+)
+// WIFISTATUS: state, then (MZPico 0.7.0+) the IPv4 address, then
 // the configured SSID, NUL-terminated. Reads up to n bytes into b (fewer
 // from older firmware); returns the state, 0xFF when unavailable.
 static uint8_t wifi_read(uint8_t *b, uint8_t n) {
@@ -355,7 +355,7 @@ uint8_t get_wifi_status(void) {
   return wifi_read(&b, 1);
 }
 
-// Firmware version text from REV, e.g. "MZPico v0.6.1 Deluxe W";
+// Firmware version text from REV, e.g. "MZPico v0.7.0 Deluxe W";
 // returns 0 and fills out (zero-terminated), nonzero when unavailable
 uint8_t get_fw_version(char *out, uint8_t n) {
   uint8_t st[4];
