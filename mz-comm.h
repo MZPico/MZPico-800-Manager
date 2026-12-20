@@ -40,6 +40,7 @@
 #define cmdX_MOUNTS     0x98
 #define cmdX_SETCONFIG  0x99
 #define cmdX_COPY       0x9A
+#define cmdX_CLOUDMAX   0x9B
 
 #define UC_FA_READ 0x01
 #define UC_FA_CREATE_WRITE 0x0A   // FA_WRITE | FA_CREATE_ALWAYS
@@ -110,6 +111,8 @@ uint8_t copy_file(const char *src, const char *dst);   // device-side copy (clou
 uint8_t list_dev(uint16_t *entries_cnt, DEV_ENTRY *entries);
 uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entries);
 uint8_t get_wifi_status(void);
+uint8_t get_wifi_ip(uint8_t *ip);
+uint32_t get_cloud_max(void);
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n); // first n bytes of a file
 uint8_t read_file(const char *path, uint8_t *buf, uint16_t n);     // first n bytes (short file: zeros)
 uint8_t write_file(const char *path, const uint8_t *buf, uint16_t n); // create/overwrite

@@ -579,7 +579,20 @@ void show_info(void) {
   DIR_ENTRY *e = dir_items ? &entries[file_selected] : 0;
 
   uint8_t on_cloud = e && !e->isDir && !strncmp(path, "cloud:", 6);
-  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, 15);
+  // WiFi boards add a line with the card's IP (REST API at :8080)
+  uint8_t wifi = wifi_status != WIFI_STATUS_NOT_SUPPORTED && wifi_status != 0xFF;
+  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 17 : 15);
+  if (wifi) {
+    if (get_wifi_ip(head)) strcpy(line, "not connected");
+    else {
+      line[0] = 0;
+      for (i = 0; i < 4; i++) { u32toa(head[i], num); strcat(line, num); if (i < 3) strcat(line, "."); }
+    }
+    info_line(15, "IP: ", line);
+    // the largest cloud MZF that fits the Pico's free RAM right now
+    u32toa(get_cloud_max(), line); strcat(line, " bytes");
+    info_line(16, "Cloud max: ", line);
+  }
 
   info_line(9, "Name: ", e ? e->filename : "-");
 

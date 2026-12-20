@@ -332,6 +332,33 @@ uint8_t get_wifi_status(void) {
   return status;
 }
 
+// IPv4 address behind the WiFi state byte (MZPico 0.6.1+); returns 0
+// and fills ip[4] when connected, nonzero otherwise
+uint8_t get_wifi_ip(uint8_t *ip) {
+  uint8_t st[4];
+  uint8_t i;
+
+  uc_cmd(cmdX_WIFISTATUS);
+  uc_status4(st);
+  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 1;
+  if (uc_rd() != WIFI_STATUS_CONNECTED) return 1;
+  for (i = 0; i < 4; i++) ip[i] = uc_rd();
+  return !(ip[0] | ip[1] | ip[2] | ip[3]);
+}
+
+// Largest cloud file loadable right now (bytes); 0 = none or unknown
+uint32_t get_cloud_max(void) {
+  uint8_t st[4];
+  uint8_t b[4];
+  uint8_t i;
+
+  uc_cmd(cmdX_CLOUDMAX);
+  uc_status4(st);
+  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 0;
+  for (i = 0; i < 4; i++) b[i] = uc_rd();
+  return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
 // First n bytes of a file (MZF/DSK headers for the info panel)
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n) {
   uint8_t st[4];
