@@ -112,6 +112,7 @@ uint8_t list_dev(uint16_t *entries_cnt, DEV_ENTRY *entries);
 uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entries);
 uint8_t get_wifi_status(void);
 uint8_t get_wifi_ip(uint8_t *ip);
+uint8_t get_fw_version(char *out, uint8_t n);
 uint32_t get_cloud_max(void);
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n); // first n bytes of a file
 uint8_t read_file(const char *path, uint8_t *buf, uint16_t n);     // first n bytes (short file: zeros)

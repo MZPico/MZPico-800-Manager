@@ -332,6 +332,21 @@ uint8_t get_wifi_status(void) {
   return status;
 }
 
+// Firmware version text from REV, e.g. "MZPico v0.6.1 Deluxe W";
+// returns 0 and fills out (zero-terminated), nonzero when unavailable
+uint8_t get_fw_version(char *out, uint8_t n) {
+  uint8_t st[4];
+  uint8_t i = 0;
+  char c;
+
+  uc_cmd(cmdREV);
+  uc_status4(st);
+  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 1;
+  while (i < n - 1 && (c = (char)uc_rd()) != 0x0d && c) out[i++] = c;
+  out[i] = 0;
+  return i == 0;
+}
+
 // IPv4 address behind the WiFi state byte (MZPico 0.6.1+); returns 0
 // and fills ip[4] when connected, nonzero otherwise
 uint8_t get_wifi_ip(uint8_t *ip) {

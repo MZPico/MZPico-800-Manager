@@ -581,7 +581,10 @@ void show_info(void) {
   uint8_t on_cloud = e && !e->isDir && !strncmp(path, "cloud:", 6);
   // WiFi boards add a line with the card's IP (REST API at :8080)
   uint8_t wifi = wifi_status != WIFI_STATUS_NOT_SUPPORTED && wifi_status != 0xFF;
-  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 17 : 15);
+  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 18 : 16);
+  // the firmware version (REV text without its "MZPico " prefix)
+  if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
+  info_line(wifi ? 17 : 15, "Firmware: ", strncmp(line, "MZPico ", 7) ? line : line + 7);
   if (wifi) {
     if (get_wifi_ip(head)) strcpy(line, "not connected");
     else {
