@@ -1091,50 +1091,249 @@ static void options_focus(void) {
   }
 }
 
-// ---- pages ----
+// ---- Sound page (Deluxe): PSG and beeper volume and stereo pan ----
 
-#define PAGES 4
-#define PAGE_CARD 0
-#define PAGE_CONFIG 1
-#define PAGE_OPTIONS 2
-#define PAGE_WIFI 3              // last: left out on boards without WiFi
-static const char *const page_name[PAGES] = { "Card", "Config", "Options", "WiFi" };
-static const char *const page_keys[PAGES] = {
-  "Up/Dn page   R refresh   ESC menu",
-  "Up/Dn page   CR enter   ESC menu",
-  "Up/Dn page   CR enter   ESC menu",
-  "Up/Dn page   CR change network   ESC"
-};
+#define cmdX_AUDIOSET 0xB0
+#define MAX_SND 12
+#define SND_Y 4                  // first slider row
+#define SND_BAR 13               // slider cells
+#define SND_BX (PAGE_X + 9)      // first bar cell (L at SND_BX - 1, R after the bar)
 
-static void draw_page(uint8_t p) {
-  if (p == PAGE_CARD) page_card();
-  else if (p == PAGE_CONFIG) page_config();
-  else if (p == PAGE_OPTIONS) page_options();
-  else page_wifi();
-  footer(page_keys[p]);
+typedef struct {
+  char sec[12];                  // ini section (psg, ctc, ...)
+  char key[12];                  // ini key
+  char label[8];
+  uint8_t ctrl;                  // AUDIOSET control: 0 volume, 1.. pans
+  uint8_t pan;                   // pan slider (L..R) instead of a volume bar
+  uint8_t chan;                  // test sound: 0-2 tone, 3 noise, 4 beeper
+  uint8_t val, saved;
+  uint8_t y;                     // screen row (a blank line between devices)
+} SND_ROW;
+static SND_ROW snd[MAX_SND];
+static uint8_t snd_n, snd_y;
+
+static const char *const psg_keys[5] = { "volume", "tone0_pan", "tone1_pan", "tone2_pan", "noise_pan" };
+static const char *const psg_labels[5] = { "Volume", "Tone 1", "Tone 2", "Tone 3", "Noise" };
+
+static uint8_t to_u8(const char *s) {
+  uint8_t v = 0;
+  while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+  return v > 100 ? 100 : v;
 }
 
-static void draw_list(uint8_t count, uint8_t sel) {
+// The value the card uses for key: the file's, else the catalog default
+static uint8_t key_level(const char *key) {
   uint8_t i;
-  for (i = 0; i < count; i++) {
-    put_multi_char_xy(LIST_X, 3 + i, ' ', LIST_W);
-    put_multi_attr_xy(LIST_X, 3 + i, i == sel ? ATTR_SEL : ATTR_BODY, LIST_W);
-    put_str_xy(LIST_X + 1, 3 + i, page_name[i]);
+  for (i = 0; i < keys_n; i++)
+    if (same(keys[i].key, key)) return to_u8(keys[i].set ? keys[i].value : keys[i].dflt);
+  return 50;
+}
+
+static void snd_add(const char *sec, const char *key, const char *label, uint8_t ctrl, uint8_t pan, uint8_t chan) {
+  SND_ROW *r;
+  if (snd_n >= MAX_SND) return;
+  r = &snd[snd_n++];
+  strncpy(r->sec, sec, 11); r->sec[11] = 0;
+  strcpy(r->key, key);
+  strcpy(r->label, label);
+  r->ctrl = ctrl; r->pan = pan; r->chan = chan;
+  r->y = snd_y++;
+  r->val = r->saved = key_level(key);
+}
+
+// The psg/ctc sections of the ini that this board runs (usable, enabled)
+static void load_sound(void) {
+  uint8_t i, j;
+  snd_n = 0;
+  snd_y = SND_Y;
+  if (load_secs()) return;
+  for (i = 0; i < secs_n; i++) {
+    if ((secs[i].flags & 6) != 2) continue;          // other board or enabled=false
+    if (snd_n) snd_y++;                              // gap before the next device
+    if (same(secs[i].type, "psg")) {
+      if (load_keys(secs[i].name, "psg")) continue;
+      for (j = 0; j < 5; j++) snd_add(secs[i].name, psg_keys[j], psg_labels[j], j, j > 0, j ? j - 1 : 0);
+    } else if (same(secs[i].type, "ctc")) {
+      if (load_keys(secs[i].name, "ctc")) continue;
+      snd_add(secs[i].name, "volume", "Beeper", 0, 0, 4);
+      snd_add(secs[i].name, "pan", "Bp pan", 1, 1, 4);
+    }
   }
 }
 
+// One slider row. Volume: the bar filled (green) up to the knob. Pan:
+// a centre mark, the bar filled (cyan) from the centre to the knob, L/R
+// at the ends. The knob is white, yellow while the row has the cursor.
+static void snd_row(uint8_t i, uint8_t focus) {
+  SND_ROW *r = &snd[i];
+  uint8_t y = r->y;
+  uint8_t pos = (uint8_t)(((uint16_t)r->val * (SND_BAR - 1) + 50) / 100), c, a, lo, hi;
+  char num[4];
+  put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
+  put_multi_attr_xy(PAGE_X, y, ATTR_BODY, PAGE_W);
+  put_str_attr_xy(PAGE_X, y, r->label, focus ? ATTR_SEL : ATTR_LABEL);
+  if (r->pan) {
+    put_char_attr_xy(SND_BX - 1, y, 'L', ATTR_LABEL);
+    put_char_attr_xy(SND_BX + SND_BAR, y, 'R', ATTR_LABEL);
+  }
+  lo = pos < SND_BAR / 2 ? pos : SND_BAR / 2;
+  hi = pos > SND_BAR / 2 ? pos : SND_BAR / 2;
+  for (c = 0; c < SND_BAR; c++) {
+    if (c == pos) a = focus ? 0x06 : 0x07;                  // knob: yellow / white
+    else if (!r->pan) a = c < pos ? 0x74 : 0x70;            // green fill, black track
+    else a = (c > lo && c < hi) || (c == SND_BAR / 2 && c != pos) ? 0x75 : 0x70;
+    put_char_attr_xy(SND_BX + c, y, (r->pan && c == SND_BAR / 2 && c != pos) ? '|' : ' ', a);
+  }
+  dec(num, r->val);
+  put_str_xy(SND_BX + SND_BAR + 2 + (r->val < 100) + (r->val < 10), y, num);
+}
+
+static void page_sound(void) {
+  uint8_t i;
+  page_clear();
+  load_sound();
+  if (!snd_n) {
+    row(3, "", "No sound device in the ini");
+    row(4, "", "(add psg or ctc on Options)");
+    return;
+  }
+  row(3, "", "Changes are heard at once");
+  for (i = 0; i < snd_n; i++) snd_row(i, 0);
+}
+
+static uint8_t audio_set(SND_ROW *r) {
+  uint8_t st[4];
+  uc_cmd(cmdX_AUDIOSET);
+  uc_wstr(r->sec);
+  uc_wr(r->ctrl);
+  uc_wr(r->val);
+  uc_status4(st);
+  return check_error(st);
+}
+
+// The level into mzpico.ini - once per row visit, not per key repeat
+static void snd_save(SND_ROW *r) {
+  char num[4];
+  if (r->val == r->saved) return;
+  dec(num, r->val);
+  if (set_config(r->sec, r->key, num)) { row(20, "", error_description); return; }
+  r->saved = r->val;
+  row(20, "", "Saved");
+}
+
+static void psg_out(uint8_t v) __naked {
+  __asm
+    push iy
+    ld iy, 4
+    add iy, sp
+    ld a, (iy+0)
+    out (0xf2), a
+    pop iy
+    ret
+  __endasm;
+}
+
+// ~0.4 s of the selected channel (the MZ-800 PSG and the card hear the
+// same port writes), then muted again; the beeper rows use the monitor beep
+static void snd_test(SND_ROW *r) {
+  uint16_t i;
+  uint8_t ch = r->chan;
+  if (ch == 4) { beep(); return; }
+  if (ch == 3) { psg_out(0xe4); psg_out(0xf0); }                       // white noise, full
+  else {
+    psg_out(0x80 | (ch << 5) | 0x0e);                                  // ~440 Hz (N = 254)
+    psg_out(0x0f);
+    psg_out(0x90 | (ch << 5));                                         // full volume
+  }
+  for (i = 0; i < 400; i++) inkey();
+  psg_out(ch == 3 ? 0xff : 0x9f | (ch << 5));                          // mute
+}
+
+// CR on the Sound page: Up/Down picks a slider, Left/Right moves it by 5
+// (SHIFT: by 1) and the card plays it at once; leaving the row saves it
+static void sound_focus(void) {
+  uint8_t k, sel = 0, step;
+  SND_ROW *r;
+  if (!snd_n) return;
+  for (;;) {
+    r = &snd[sel];
+    snd_row(sel, 1);
+    footer("Lt/Rt move SHIFT fine T test ESC");
+    k = wait_key();
+    if (k == 0x14 || k == 0x13) {
+      step = key_shift ? 1 : 5;
+      if (k == 0x14) r->val = r->val > step ? r->val - step : 0;
+      else r->val = r->val + step < 100 ? r->val + step : 100;
+      if (audio_set(r)) row(20, "", error_description);
+      continue;
+    }
+    if (k == 'T' || k == 't') { snd_test(r); continue; }
+    snd_save(r);
+    if (k == 0x1b || k == 0x0d || k == 0x0a) { snd_row(sel, 0); return; }
+    if (k == 0x12 && sel) { snd_row(sel, 0); sel--; }
+    else if (k == 0x11 && sel + 1 < snd_n) { snd_row(sel, 0); sel++; }
+  }
+}
+
+// ---- pages ----
+
+// Page ids; the list shown is built at start from what this board has
+#define PAGE_CARD 0
+#define PAGE_WIFI 1              // Pico W boards
+#define PAGE_SOUND 2             // Deluxe boards
+#define PAGE_CONFIG 3            // holds "Restart the card"
+#define PAGE_OPTIONS 4           // last: the advanced every-key editor
+#define PAGE_IDS 5
+static const char *const page_name[PAGE_IDS] = { "Card", "WiFi", "Sound", "Config", "Options" };
+static const char *const page_keys[PAGE_IDS] = {
+  "Up/Dn page   R refresh   ESC menu",
+  "Up/Dn page   CR change network   ESC",
+  "Up/Dn page   CR enter   ESC menu",
+  "Up/Dn page   CR enter   ESC menu",
+  "Up/Dn page   CR enter   ESC menu"
+};
+static uint8_t pages[PAGE_IDS];
+static uint8_t pages_n;
+
+static void draw_page(uint8_t id) {
+  if (id == PAGE_CARD) page_card();
+  else if (id == PAGE_WIFI) page_wifi();
+  else if (id == PAGE_SOUND) page_sound();
+  else if (id == PAGE_CONFIG) page_config();
+  else page_options();
+  footer(page_keys[id]);
+}
+
+static void draw_list(uint8_t sel) {
+  uint8_t i;
+  for (i = 0; i < pages_n; i++) {
+    put_multi_char_xy(LIST_X, 3 + i, ' ', LIST_W);
+    put_multi_attr_xy(LIST_X, 3 + i, i == sel ? ATTR_SEL : ATTR_BODY, LIST_W);
+    put_str_xy(LIST_X + 1, 3 + i, page_name[pages[i]]);
+  }
+}
+
+// WiFi: unless WIFISTATUS says NOT_SUPPORTED (a failed read, 0xFF, is not
+// proof - the page then shows "-"). Sound: a Deluxe board (CARDINFO)
+static void build_pages(void) {
+  uint8_t b[64];
+  pages_n = 0;
+  pages[pages_n++] = PAGE_CARD;
+  if (get_wifi_status() != WIFI_STATUS_NOT_SUPPORTED) pages[pages_n++] = PAGE_WIFI;
+  if (!get_card_info(b) && (b[1] & 1)) pages[pages_n++] = PAGE_SOUND;
+  pages[pages_n++] = PAGE_CONFIG;
+  pages[pages_n++] = PAGE_OPTIONS;
+}
+
 void main(void) {
-  uint8_t k, sel = 0, count;
+  uint8_t k, sel = 0, id;
 
   machine_mode_700();
   console_init();
-  // WiFi pages only on WiFi boards: NOT_SUPPORTED says so; a failed read
-  // (0xFF) is not proof, and the WiFi page then just shows "-"
-  k = get_wifi_status();
-  count = k == WIFI_STATUS_NOT_SUPPORTED ? PAGES - 1 : PAGES;
+  build_pages();
   draw_frame();
-  draw_list(count, sel);
-  draw_page(sel);
+  draw_list(sel);
+  draw_page(pages[sel]);
   for (;;) {
     k = wait_key();
     if (k == 0x1b) {                   // back to the boot menu
@@ -1142,11 +1341,15 @@ void main(void) {
       beep();                          // as the explorer's F5
       read_and_execute();
     }
-    if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
-    if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
-    if (sel == PAGE_CARD && (k == 'R' || k == 'r')) draw_page(sel);
-    if (sel == PAGE_CONFIG && (k == 0x0d || k == 0x0a)) { config_focus(); draw_page(sel); }
-    if (sel == PAGE_OPTIONS && (k == 0x0d || k == 0x0a)) { options_focus(); draw_page(sel); }
-    if (sel == PAGE_WIFI && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
+    if (k == 0x12 && sel) { sel--; draw_list(sel); draw_page(pages[sel]); continue; }
+    if (k == 0x11 && sel + 1 < pages_n) { sel++; draw_list(sel); draw_page(pages[sel]); continue; }
+    id = pages[sel];
+    if (id == PAGE_CARD) { if (k == 'R' || k == 'r') draw_page(id); continue; }
+    if (k != 0x0d && k != 0x0a) continue;
+    if (id == PAGE_WIFI) wifi_change();
+    else if (id == PAGE_SOUND) sound_focus();
+    else if (id == PAGE_CONFIG) config_focus();
+    else options_focus();
+    draw_page(id);
   }
 }
