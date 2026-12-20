@@ -20,7 +20,9 @@ typedef struct {
   uint8_t (*execute)(void);
 } menu_entry_t;
 
-menu_entry_t menu[MAX_MENU_ITEMS];
+// One slot more than the configured entries may fill: Settings always fits
+menu_entry_t menu[MAX_MENU_ITEMS + 1];
+static uint8_t menu_limit;   // entries allowed (the terminator takes one slot more)
 
 ConfigEntry config[MAX_MENU_ITEMS + 5];
 
@@ -162,11 +164,11 @@ int add_menu_entry(char key, const char *desc,
                    uint8_t (*execute)(void)) {
   int i = 0;
 
-  while (i < MAX_MENU_ITEMS - 1 && menu[i].key != 0x00) {
+  while (i < menu_limit && menu[i].key != 0x00) {
     i++;
   }
 
-  if (i >= MAX_MENU_ITEMS - 1) {
+  if (i >= menu_limit) {
     return -1;
   }
 
@@ -210,6 +212,7 @@ void init_menu(void) {
   exec_wrappers[17] = exec_func_17;
 
   reset_menu();
+  menu_limit = MAX_MENU_ITEMS - 1;
   add_menu_entry('F', "Floppy disk", fdc_enabled, execute_fdc);
   add_menu_entry('Q', "Quick disk", qd_enabled, execute_qd);
   add_menu_entry('C', "Cassette tape", NULL, execute_tape_entry);
@@ -239,6 +242,7 @@ void init_menu(void) {
 
   // Settings last, so an ini key_s entry keeps the S key
   for (int i = 0; menu[i].key != 0x00; i++) if (menu[i].key == 'S') return;
+  menu_limit = MAX_MENU_ITEMS;         // the reserved slot: a full menu keeps Settings
   add_menu_entry('S', "Settings", NULL, execute_settings);
 }
 
