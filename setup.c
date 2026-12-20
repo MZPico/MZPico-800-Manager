@@ -306,8 +306,10 @@ static uint8_t pick_network(char *ssid, uint8_t *open) {
   row(3, "", "Scanning...");
   footer("ESC stop waiting");
   n = wifi_scan();
-  if (n == 0xFF) { row(3, "", error_description); footer("any key"); wait_key(); return 0; }
-  row(3, "Pick a network:", "");
+  // a failed or stopped scan still offers "Other network..." (typing a
+  // name worked before there was a scan and must keep working)
+  if (n == 0xFF) { row(3, "", error_description); n = 0; }
+  else row(3, "Pick a network:", "");
   footer("Up/Dn select   CR connect   ESC back");
   for (;;) {
     for (i = 0; i < n; i++) net_row(top + i, i, sel, current);
