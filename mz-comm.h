@@ -42,6 +42,7 @@
 #define cmdX_COPY       0x9A
 #define cmdX_CLOUDMAX   0x9B
 #define cmdX_WIFISET    0x9C
+#define cmdX_CARDINFO   0x9D
 
 #define UC_FA_READ 0x01
 #define UC_FA_CREATE_WRITE 0x0A   // FA_WRITE | FA_CREATE_ALWAYS
@@ -118,6 +119,7 @@ void get_wifi_ssid(char *out);                      // configured SSID (33 bytes
 uint8_t wifi_set(const char *ssid, const char *pass); // connect now, save to the ini; 6 = not saved
 uint8_t get_fw_version(char *out, uint8_t n);
 uint32_t get_cloud_max(void);
+uint8_t get_card_info(uint8_t *b);                  // CARDINFO: 64-byte record (firmware card_info.hpp); 0 = ok
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n); // first n bytes of a file
 uint8_t read_file(const char *path, uint8_t *buf, uint16_t n);     // first n bytes (short file: zeros)
 uint8_t write_file(const char *path, const uint8_t *buf, uint16_t n); // create/overwrite
