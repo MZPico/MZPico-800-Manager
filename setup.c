@@ -1181,6 +1181,7 @@ static void snd_row(uint8_t i, uint8_t focus) {
   SND_ROW *r = &snd[i];
   uint8_t y = r->y;
   uint8_t pos = (uint8_t)(((uint16_t)r->val * (SND_BAR - 1) + 50) / 100), c, a, lo, hi;
+  char ch;
   char num[4];
   put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
   put_multi_attr_xy(PAGE_X, y, ATTR_BODY, PAGE_W);
@@ -1189,13 +1190,23 @@ static void snd_row(uint8_t i, uint8_t focus) {
     put_char_attr_xy(SND_BX - 1, y, 'L', ATTR_LABEL);
     put_char_attr_xy(SND_BX + SND_BAR, y, 'R', ATTR_LABEL);
   }
-  lo = pos < SND_BAR / 2 ? pos : SND_BAR / 2;
-  hi = pos > SND_BAR / 2 ? pos : SND_BAR / 2;
+  lo = SND_BAR / 2; hi = SND_BAR / 2;
+  if (pos < lo) lo = pos;
+  if (pos > hi) hi = pos;
+  // plain ifs only: sccz80 miscompiles comparisons used as values
   for (c = 0; c < SND_BAR; c++) {
-    if (c == pos) a = focus ? 0x06 : 0x07;                  // knob: yellow / white
-    else if (!r->pan) a = c < pos ? 0x74 : 0x70;            // green fill, black track
-    else a = (c > lo && c < hi) || (c == SND_BAR / 2 && c != pos) ? 0x75 : 0x70;
-    put_char_attr_xy(SND_BX + c, y, (r->pan && c == SND_BAR / 2 && c != pos) ? '|' : ' ', a);
+    a = 0x70;                                               // black track
+    ch = ' ';
+    if (c == pos) {
+      a = 0x07;                                             // knob: white,
+      if (focus) a = 0x06;                                  // yellow with the cursor
+    } else if (!r->pan) {
+      if (c < pos) a = 0x74;                                // volume: green fill
+    } else {
+      if (c > lo) { if (c < hi) a = 0x75; }                 // pan: cyan between centre and knob
+      if (c == SND_BAR / 2) { a = 0x75; ch = '|'; }         // the centre mark
+    }
+    put_char_attr_xy(SND_BX + c, y, ch, a);
   }
   val3(num, r->val);
   put_str_xy(SND_VX, y, num);            // the same field on every redraw
