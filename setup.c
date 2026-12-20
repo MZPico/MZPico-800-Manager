@@ -1378,6 +1378,224 @@ static void sound_focus(void) {
   }
 }
 
+// ---- Clock page: the date and time (the Unicard RTC commands, as the
+// real card and mz800emu unimgr define them: 3 binary bytes, D,M,Y-1980 /
+// H,M,S, local time), the time zone and the NTP server ([clock] in the
+// ini; the card applies a new zone at once, the NTP server at restart) ----
+
+#define cmdRTCSETD 0x60
+#define cmdRTCSETT 0x61
+#define cmdRTCGETD 0x62
+#define cmdRTCGETT 0x63
+
+static uint8_t rtc_get(uint8_t cmd, uint8_t *o) {
+  uint8_t st[4];
+  uc_cmd(cmd);
+  uc_status4(st);
+  if (check_error(st) || !(st[0] & UC_ST_OUTPUT) || st[2] < 3) return 1;
+  uc_read(o, 3);
+  return 0;
+}
+
+static uint8_t rtc_set(uint8_t cmd, uint8_t a, uint8_t b, uint8_t c) {
+  uint8_t st[4];
+  uc_cmd(cmd);
+  uc_wr(a); uc_wr(b); uc_wr(c);
+  uc_status4(st);
+  return check_error(st);
+}
+
+static char *two(char *o, uint8_t v) {
+  *o++ = '0' + (char)(v / 10 % 10); *o++ = '0' + (char)(v % 10); *o = 0;
+  return o;
+}
+
+// "2026-12-20 22:41"; nonzero when the card does not answer
+static uint8_t clock_text(char *o) {
+  uint8_t d[3], t[3];
+  if (rtc_get(cmdRTCGETD, d) || rtc_get(cmdRTCGETT, t)) return 1;
+  o = dec(o, 1980 + (uint16_t)d[2]); *o++ = '-';
+  o = two(o, d[1]); *o++ = '-';
+  o = two(o, d[0]); *o++ = ' ';
+  o = two(o, t[0]); *o++ = ':';
+  two(o, t[1]);
+  return 0;
+}
+
+#define ZONES 12
+static const char *const zone_name[ZONES] = {
+  "Central Europe", "UK, Ireland", "Western Europe", "Eastern Europe", "Moscow",
+  "US Eastern", "US Central", "US Mountain", "US Pacific", "Japan", "UTC",
+  "Other (POSIX TZ)"
+};
+static const char *const zone_tz[ZONES] = {
+  "CET-1CEST,M3.5.0,M10.5.0/3", "GMT0BST,M3.5.0/1,M10.5.0", "WET0WEST,M3.5.0/1,M10.5.0",
+  "EET-2EEST,M3.5.0/3,M10.5.0/4", "MSK-3", "EST5EDT,M3.2.0,M11.1.0", "CST6CDT,M3.2.0,M11.1.0",
+  "MST7MDT,M3.2.0,M11.1.0", "PST8PDT,M3.2.0,M11.1.0", "JST-9", "UTC0", ""
+};
+
+static char clk_tz[64];        // [clock] timezone (empty = the default)
+static char clk_ntp[64];       // [clock] ntp_server (empty = pool.ntp.org)
+static uint8_t clk_w;          // Pico W board: NTP
+
+static void clock_ini(void) {
+  uint8_t st[4];
+  clk_tz[0] = clk_ntp[0] = 0;
+  if (ini_open(3, "clock", st)) return;
+  while (st[0] & UC_ST_STREAM) {
+    uc_read(rec, INI_REC);
+    if (!strcmp((char *)rec, "timezone")) cpy(clk_tz, rec + 32, 63);
+    else if (!strcmp((char *)rec, "ntp_server")) cpy(clk_ntp, rec + 32, 63);
+    uc_status4(st);
+  }
+}
+
+// the zone list entry of the current zone; ZONES - 1 = a typed one
+static uint8_t zone_index(void) {
+  uint8_t i;
+  if (!clk_tz[0]) return 0;
+  for (i = 0; i + 1 < ZONES; i++) if (!strcmp(clk_tz, zone_tz[i])) return i;
+  return ZONES - 1;
+}
+
+#define CLK_ACT_Y 10
+static uint8_t clk_act_n;
+
+static const char *const clk_act[3] = { "Set the date and time", "Time zone", "NTP server" };
+
+static void clock_actions(uint8_t sel) {
+  uint8_t i;
+  for (i = 0; i < clk_act_n; i++) {
+    row(CLK_ACT_Y + i, "", clk_act[i]);
+    put_multi_attr_xy(PAGE_X, CLK_ACT_Y + i, i == sel ? ATTR_SEL : ATTR_BODY, PAGE_W);
+  }
+}
+
+static void page_clock(void) {
+  uint8_t b[64];
+  char line[40];
+  char *o;
+  uint32_t age;
+  uint8_t z;
+  page_clear();
+  clk_w = !get_card_info(b) && (b[1] & 0x80);
+  clock_ini();
+  if (clock_text(line)) strcpy(line, "-");
+  line[10] = 0;
+  row(3, "Date     ", line);
+  row(4, "Time     ", line[0] == '-' ? "-" : line + 11);
+  z = zone_index();
+  row(5, "Zone     ", z == ZONES - 1 ? clk_tz : zone_name[z]);
+  // CARDINFO 56: 0 not set, 1 set here (RTCSET), 2 NTP; 57: seconds since
+  if (b[0] < 3 || !b[56]) strcpy(line, "not set");
+  else if (b[56] == 1) strcpy(line, "set by hand");
+  else {
+    age = le32(b + 57);
+    strcpy(line, "NTP, ");
+    if (age < 3600) { o = dec(line + 5, age / 60); strcpy(o, " min ago"); }
+    else { o = dec(line + 5, age / 3600); strcpy(o, " h ago"); }
+  }
+  row(6, "Source   ", line);
+  if (clk_w) row(7, "NTP      ", clk_ntp[0] ? clk_ntp : "pool.ntp.org");
+  clk_act_n = clk_w ? 3 : 2;
+  clock_actions(0xFF);
+  if (!clk_w) row(CLK_ACT_Y + 3, "", "Kept until power-off");
+}
+
+static void clock_msg(const char *m) {
+  row(19, "", m);
+  footer("any key");
+  wait_key();
+}
+
+static void clock_set(void) {
+  char t[20];
+  uint16_t v[5];
+  uint8_t i, n = 0, dig = 0, r;
+  const char *p;
+  if (clock_text(t)) strcpy(t, "2026-01-01 12:00");
+  row(16, "", "YYYY-MM-DD HH:MM");
+  footer("CR set   ESC cancel");
+  if (!input_line(PAGE_X, 17, 16, t, 17)) return;
+  for (i = 0; i < 5; i++) v[i] = 0;
+  for (p = t; *p && n < 5; p++) {
+    if (*p >= '0' && *p <= '9') { v[n] = v[n] * 10 + (uint16_t)(*p - '0'); dig = 1; }
+    else if (dig) { n++; dig = 0; }
+  }
+  if (dig) n++;
+  if (n != 5 || v[0] < 1980 || v[0] > 2107 || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 ||
+      v[3] > 23 || v[4] > 59) { clock_msg("Not a valid date and time"); return; }
+  r = rtc_set(cmdRTCSETD, (uint8_t)v[2], (uint8_t)v[1], (uint8_t)(v[0] - 1980));
+  if (!r) r = rtc_set(cmdRTCSETT, (uint8_t)v[3], (uint8_t)v[4], 0);
+  clock_msg(r ? error_description : (clk_w ? "Set (NTP corrects it)" : "Set"));
+}
+
+static void zone_pick(void) {
+  char tz[64];
+  uint8_t i, k, cur, sel, r;
+  cur = zone_index();
+  sel = cur;
+  page_clear();
+  row(3, "Time zone:", "");
+  footer("Up/Dn select   CR set   ESC back");
+  for (;;) {
+    for (i = 0; i < ZONES; i++) {
+      put_multi_char_xy(PAGE_X, 5 + i, ' ', PAGE_W);
+      put_multi_attr_xy(PAGE_X, 5 + i, i == sel ? ATTR_SEL : ATTR_BODY, PAGE_W);
+      put_char_attr_xy(PAGE_X, 5 + i, i == cur ? '*' : ' ', i == sel ? ATTR_SEL : ATTR_BODY);
+      put_str_xy(PAGE_X + 2, 5 + i, zone_name[i]);
+    }
+    k = wait_key();
+    if (k == 0x1b) return;
+    if (k == 0x12 && sel) sel--;
+    else if (k == 0x11 && sel + 1 < ZONES) sel++;
+    else if (k == 0x0d || k == 0x0a) break;
+  }
+  if (sel == ZONES - 1) {                   // a raw POSIX TZ string
+    strcpy(tz, clk_tz);
+    row(18, "", "POSIX TZ, e.g. CET-1CEST,...");
+    footer("CR ok   ESC cancel   SHIFT uppercase");
+    if (!input_line(PAGE_X, 19, PAGE_W, tz, sizeof(tz)) || !tz[0]) return;
+  } else strcpy(tz, zone_tz[sel]);
+  r = set_config("clock", "timezone", tz);
+  row(21, "", r ? error_description : "Zone set");
+  footer("any key");
+  wait_key();
+}
+
+static void ntp_edit(void) {
+  char v[64];
+  uint8_t r;
+  strcpy(v, clk_ntp);
+  row(16, "", "Server (empty: pool.ntp.org,");
+  row(17, "", "off: no NTP)");
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  if (!input_line(PAGE_X, 18, PAGE_W, v, sizeof(v))) return;
+  if (!strcmp(v, clk_ntp)) return;          // unchanged: nothing written
+  r = set_config("clock", "ntp_server", v); // empty deletes the key
+  clock_msg(r ? error_description : "Saved: restart on Config");
+}
+
+// CR on the Clock page: Up/Down picks an action, CR runs it, ESC back
+static void clock_focus(void) {
+  uint8_t k, sel = 0;
+  for (;;) {
+    if (sel >= clk_act_n) sel = clk_act_n - 1;
+    clock_actions(sel);
+    footer("Up/Dn select   CR do it   ESC back");
+    k = wait_key();
+    if (k == 0x1b) return;
+    if (k == 0x12 && sel) sel--;
+    else if (k == 0x11 && sel + 1 < clk_act_n) sel++;
+    else if (k == 0x0d || k == 0x0a) {
+      if (sel == 0) clock_set();
+      else if (sel == 1) zone_pick();
+      else ntp_edit();
+      page_clock();                         // the values may have changed
+    }
+  }
+}
+
 // ---- pages ----
 
 // Page ids; the list shown is built at start from what this board has
@@ -1386,11 +1604,13 @@ static void sound_focus(void) {
 #define PAGE_SOUND 2             // Deluxe boards
 #define PAGE_CONFIG 3            // holds "Restart the card"
 #define PAGE_OPTIONS 4           // last: the advanced every-key editor
-#define PAGE_IDS 5
-static const char *const page_name[PAGE_IDS] = { "Card", "WiFi", "Sound", "Config", "Options" };
+#define PAGE_CLOCK 5             // date, time, zone (every board)
+#define PAGE_IDS 6
+static const char *const page_name[PAGE_IDS] = { "Card", "WiFi", "Sound", "Config", "Options", "Clock" };
 static const char *const page_keys[PAGE_IDS] = {
   "Up/Dn page   R refresh   ESC menu",
   "Up/Dn page   CR change network   ESC",
+  "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR enter   ESC menu"
@@ -1403,6 +1623,7 @@ static void draw_page(uint8_t id) {
   else if (id == PAGE_WIFI) page_wifi();
   else if (id == PAGE_SOUND) page_sound();
   else if (id == PAGE_CONFIG) page_config();
+  else if (id == PAGE_CLOCK) page_clock();
   else page_options();
   footer(page_keys[id]);
 }
@@ -1424,6 +1645,7 @@ static void build_pages(void) {
   pages[pages_n++] = PAGE_CARD;
   if (get_wifi_status() != WIFI_STATUS_NOT_SUPPORTED) pages[pages_n++] = PAGE_WIFI;
   if (!get_card_info(b) && (b[1] & 1)) pages[pages_n++] = PAGE_SOUND;
+  pages[pages_n++] = PAGE_CLOCK;
   pages[pages_n++] = PAGE_CONFIG;
   pages[pages_n++] = PAGE_OPTIONS;
 }
@@ -1455,6 +1677,7 @@ void main(void) {
     if (id == PAGE_WIFI) wifi_change();
     else if (id == PAGE_SOUND) sound_focus();
     else if (id == PAGE_CONFIG) config_focus();
+    else if (id == PAGE_CLOCK) clock_focus();
     else options_focus();
     draw_page(id);
   }
