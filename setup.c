@@ -1098,6 +1098,7 @@ static void options_focus(void) {
 #define SND_Y 4                  // first slider row
 #define SND_BAR 13               // slider cells
 #define SND_BX (PAGE_X + 9)      // first bar cell (L at SND_BX - 1, R after the bar)
+#define SND_VX (SND_BX + SND_BAR + 2)   // the value field, 3 columns
 
 typedef struct {
   char sec[12];                  // ini section (psg, ctc, ...)
@@ -1161,6 +1162,18 @@ static void load_sound(void) {
   }
 }
 
+// v in a fixed 3-column field, right-aligned ("  5", " 50", "100").
+// Built with ifs: sccz80 miscompiles a comparison used as a number
+// ("x + (v < 10)" added v itself, not 0/1 - the values landed all over
+// the screen)
+static void val3(char *o, uint8_t v) {
+  o[0] = ' '; o[1] = ' ';
+  if (v >= 100) o[0] = '1';
+  if (v >= 10) o[1] = '0' + (v / 10) % 10;
+  o[2] = '0' + v % 10;
+  o[3] = 0;
+}
+
 // One slider row. Volume: the bar filled (green) up to the knob. Pan:
 // a centre mark, the bar filled (cyan) from the centre to the knob, L/R
 // at the ends. The knob is white, yellow while the row has the cursor.
@@ -1184,8 +1197,8 @@ static void snd_row(uint8_t i, uint8_t focus) {
     else a = (c > lo && c < hi) || (c == SND_BAR / 2 && c != pos) ? 0x75 : 0x70;
     put_char_attr_xy(SND_BX + c, y, (r->pan && c == SND_BAR / 2 && c != pos) ? '|' : ' ', a);
   }
-  dec(num, r->val);
-  put_str_xy(SND_BX + SND_BAR + 2 + (r->val < 100) + (r->val < 10), y, num);
+  val3(num, r->val);
+  put_str_xy(SND_VX, y, num);            // the same field on every redraw
 }
 
 static void page_sound(void) {
@@ -1215,7 +1228,7 @@ static uint8_t audio_set(SND_ROW *r) {
 static void snd_save(SND_ROW *r) {
   char num[4];
   if (r->val == r->saved) return;
-  dec(num, r->val);
+  dec(num, r->val);                    // 0-100: fits num[4]
   if (set_config(r->sec, r->key, num)) { row(20, "", error_description); return; }
   r->saved = r->val;
   row(20, "", "Saved");
