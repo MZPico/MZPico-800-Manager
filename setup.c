@@ -720,7 +720,9 @@ static uint8_t load_keys(const char *sec, const char *type) {
     }
     // byte 111: the firmware cut the key or value to fit; values over
     // 63 characters do not fit the editor either
-    keys[i].cut = rec[111] || strlen((char *)rec + 32) > 63;
+    keys[i].cut = 0;                   // plain ifs: no comparison used as a value
+    if (rec[111]) keys[i].cut = 1;
+    if (strlen((char *)rec + 32) > 63) keys[i].cut = 1;
     rec[32 + 63] = 0;
     cpy(keys[i].value, rec + 32, 63);
     keys[i].set = 1;
@@ -1101,7 +1103,7 @@ static void options_focus(void) {
 #define SND_VX (SND_BX + SND_BAR + 2)   // the value field, 3 columns
 
 typedef struct {
-  char sec[12];                  // ini section (psg, ctc, ...)
+  char sec[32];                  // ini section (psg, ctc, ...): the whole name INI mode 2 sends
   char key[12];                  // ini key
   char label[8];
   uint8_t ctrl;                  // AUDIOSET control: 0 volume, 1.. pans
@@ -1116,10 +1118,38 @@ static uint8_t snd_n, snd_y;
 static const char *const psg_keys[5] = { "volume", "tone0_pan", "tone1_pan", "tone2_pan", "noise_pan" };
 static const char *const psg_labels[5] = { "Volume", "Tone 1", "Tone 2", "Tone 3", "Noise" };
 
+// A level as the firmware reads it (iniparser_getint = strtol base 0:
+// blanks, a sign, 0x hex, a leading 0 octal), clamped to 0..100. 8-bit
+// with saturation: a value past 100 sticks at 101 before it could wrap
+// ("300" must not become 44). Character codes and constant multipliers
+// only - 'a' literals and a uint16 shift-or-multiply chain trip the z88dk
+// optimiser ("cannot parse variable: a").
 static uint8_t to_u8(const char *s) {
   uint8_t v = 0;
-  while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
-  return v > 100 ? 100 : v;
+  uint8_t base = 10, neg = 0, d;
+  while (*s == 0x20 || *s == 0x09) s++;
+  if (*s == 0x2d) { neg = 1; s++; }                          // '-'
+  else if (*s == 0x2b) s++;                                  // '+'
+  if (*s == 0x30) {                                          // '0': octal, or 0x hex
+    base = 8;
+    if (s[1] == 0x78 || s[1] == 0x58) { base = 16; s += 2; }
+  }
+  for (;;) {
+    d = 0xFF;
+    if (*s >= 0x30 && *s <= 0x39) d = *s - 0x30;               // 0-9
+    else if (*s >= 0x61 && *s <= 0x66) d = *s - 0x61 + 10;     // a-f
+    else if (*s >= 0x41 && *s <= 0x46) d = *s - 0x41 + 10;     // A-F
+    if (d >= base) break;
+    if (v <= 100) {
+      if (base == 16) { if (v > 6) v = 101; else v = (v << 4) + d; }
+      else if (base == 8) { if (v > 12) v = 101; else v = (v << 3) + d; }
+      else { if (v > 10) v = 101; else v = v * 10 + d; }
+    }
+    s++;
+  }
+  if (neg) return 0;
+  if (v > 100) v = 100;
+  return v;
 }
 
 // The value the card uses for key: the file's, else the catalog default
@@ -1134,7 +1164,7 @@ static void snd_add(const char *sec, const char *key, const char *label, uint8_t
   SND_ROW *r;
   if (snd_n >= MAX_SND) return;
   r = &snd[snd_n++];
-  strncpy(r->sec, sec, 11); r->sec[11] = 0;
+  strncpy(r->sec, sec, 31); r->sec[31] = 0;
   strcpy(r->key, key);
   strcpy(r->label, label);
   r->ctrl = ctrl; r->pan = pan; r->chan = chan;
@@ -1143,23 +1173,29 @@ static void snd_add(const char *sec, const char *key, const char *label, uint8_t
 }
 
 // The psg/ctc sections of the ini that this board runs (usable, enabled)
-static void load_sound(void) {
-  uint8_t i, j;
+static uint8_t load_sound(void) {
+  uint8_t i, j, pan, chan;
   snd_n = 0;
   snd_y = SND_Y;
-  if (load_secs()) return;
+  if (load_secs()) return 1;
   for (i = 0; i < secs_n; i++) {
     if ((secs[i].flags & 6) != 2) continue;          // other board or enabled=false
     if (snd_n) snd_y++;                              // gap before the next device
     if (same(secs[i].type, "psg")) {
       if (load_keys(secs[i].name, "psg")) continue;
-      for (j = 0; j < 5; j++) snd_add(secs[i].name, psg_keys[j], psg_labels[j], j, j > 0, j ? j - 1 : 0);
+      for (j = 0; j < 5; j++) {
+        // plain ifs: sccz80 miscompiles a comparison used as a value
+        pan = 0; chan = 0;
+        if (j) { pan = 1; chan = j - 1; }
+        snd_add(secs[i].name, psg_keys[j], psg_labels[j], j, pan, chan);
+      }
     } else if (same(secs[i].type, "ctc")) {
       if (load_keys(secs[i].name, "ctc")) continue;
       snd_add(secs[i].name, "volume", "Beeper", 0, 0, 4);
       snd_add(secs[i].name, "pan", "Bp pan", 1, 1, 4);
     }
   }
+  return 0;
 }
 
 // v in a fixed 3-column field, right-aligned ("  5", " 50", "100").
@@ -1215,7 +1251,7 @@ static void snd_row(uint8_t i, uint8_t focus) {
 static void page_sound(void) {
   uint8_t i;
   page_clear();
-  load_sound();
+  if (load_sound()) { row(3, "", error_description); return; }
   if (!snd_n) {
     row(3, "", "No sound device in the ini");
     row(4, "", "(add psg or ctc on Options)");
@@ -1270,7 +1306,8 @@ static void snd_test(SND_ROW *r) {
     psg_out(0x90 | (ch << 5));                                         // full volume
   }
   for (i = 0; i < 400; i++) inkey();
-  psg_out(ch == 3 ? 0xff : 0x9f | (ch << 5));                          // mute
+  if (ch == 3) psg_out(0xff);                                          // mute
+  else psg_out(0x9f | (ch << 5));
 }
 
 // CR on the Sound page: Up/Down picks a slider, Left/Right moves it by 5
@@ -1279,15 +1316,21 @@ static void sound_focus(void) {
   uint8_t k, sel = 0, step;
   SND_ROW *r;
   if (!snd_n) return;
+  key_release();                       // the CR that entered the page
   for (;;) {
     r = &snd[sel];
     snd_row(sel, 1);
     footer("Lt/Rt move SHIFT fine T test ESC");
-    k = wait_key();
+    // inkey, not wait_key: a held key repeats like in BASIC
+    while (!(k = inkey()));
     if (k == 0x14 || k == 0x13) {
-      step = key_shift ? 1 : 5;
-      if (k == 0x14) r->val = r->val > step ? r->val - step : 0;
-      else r->val = r->val + step < 100 ? r->val + step : 100;
+      step = 5;
+      if (key_shift) step = 1;
+      if (k == 0x14) {
+        if (r->val > step) r->val = r->val - step; else r->val = 0;
+      } else {
+        if (r->val + step < 100) r->val = r->val + step; else r->val = 100;
+      }
       if (audio_set(r)) row(20, "", error_description);
       continue;
     }
@@ -1354,8 +1397,11 @@ void main(void) {
 
   machine_mode_700();
   console_init();
-  build_pages();
+  // the frame first: CARDINFO (in build_pages) may take seconds on its
+  // first f_getfree of a large card, the old screen must not linger
   draw_frame();
+  row(3, "", "Reading the card...");
+  build_pages();
   draw_list(sel);
   draw_page(pages[sel]);
   for (;;) {
