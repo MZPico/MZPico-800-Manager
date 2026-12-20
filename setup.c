@@ -283,6 +283,7 @@ void main(void) {
     k = wait_key();
     if (k == 0x1b) {                   // back to the boot menu
       mount_entry("@menu");
+      beep();                          // as the explorer's F5
       read_and_execute();
     }
     if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
