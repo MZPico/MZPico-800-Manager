@@ -466,12 +466,11 @@ static void outcome(uint8_t failed, const char *ok_text) {
 // mzpico.bak first
 static void config_copy(void) {
   char src[24], dst[24], bak[24];
-  uint8_t v = other_vol(), r = 0;
+  uint8_t v = other_vol(), r = 0, moved = 0;
   if (!can_copy() || !confirm(v == 1 ? "Copy it to sd:/? Y/N" : "Copy it to flash:/? Y/N")) return;
   cfg_path(src, cfg_used, "mzpico.ini");
   cfg_path(dst, v, "mzpico.ini");
   cfg_path(bak, v, "mzpico.bak");
-  uint8_t moved = 0;
   if (cfg_files & (v == 1 ? 1 : 2)) {
     fs_unlink(bak);                     // no older backup is fine
     r = fs_rename(dst, bak);
@@ -559,7 +558,9 @@ static void restart_card(void) {
   if (tries == 9 || mount_entry("@menu")) {
     row(17, "", "The card did not answer:");
     row(18, "", "press RESET");
-    for (;;) ;
+    footer("any key");
+    wait_key();
+    return;
   }
   beep();
   read_and_execute();
