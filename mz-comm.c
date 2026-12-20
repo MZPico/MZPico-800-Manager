@@ -177,7 +177,7 @@ static const char *cloud_text(uint8_t code) {
 // right corner (beside the WiFi icon) and ESC to stop waiting (the device finishes the
 // transfer on its own and answers "busy" until then) - then returns
 // nonzero and fills error_description when the status reports ERROR
-static uint8_t check_error(uint8_t *st) {
+uint8_t check_error(uint8_t *st) {
   static const char spin[] = "|/-\\";
   uint8_t n = 0;
   while (st[0] & UC_ST_INPROG) {
@@ -401,26 +401,6 @@ void get_wifi_ssid(char *out) {
   strcpy(out, (char *)b + 5);
 }
 
-// CARDINFO (MZPico 0.7.0+): the 64-byte card record, layout in the
-// firmware's card_info.hpp; returns 0 and fills b[64]
-uint8_t get_card_info(uint8_t *b) {
-  uint8_t st[4];
-  uint8_t r;
-
-  uc_cmd(cmdX_CARDINFO);
-  uc_status4(st);
-  r = check_error(st);
-  // older firmware answers "Not implemented" (error 1) or too little:
-  // say what would help; any other failure (ESC = 0xFE) keeps its text
-  if (r == 1 || (!r && (!(st[0] & UC_ST_OUTPUT) || st[2] < 64))) {
-    strcpy(error_description, "Needs firmware 0.7.0+");
-    return 1;
-  }
-  if (r) return 1;
-  uc_read(b, 64);
-  return 0;
-}
-
 // Largest cloud file loadable right now (bytes); 0 = none or unknown
 uint32_t get_cloud_max(void) {
   uint8_t st[4];
@@ -513,16 +493,6 @@ static uint8_t simple_cmd_done(void) {
 
 uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return simple_cmd_done(); }
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
-// WIFISET: the Pico leaves its network and joins this one (empty password
-// = open network), and saves both into [cloud] of the loaded mzpico.ini.
-// Returns the error code: 0 ok, 6 (FatFS) = switched but not saved.
-uint8_t wifi_set(const char *ssid, const char *pass) {
-  uint8_t st[4];
-  uc_cmd(cmdX_WIFISET); uc_wstr(ssid); uc_wstr(pass);
-  uc_status4(st);
-  return check_error(st);
-}
-
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }

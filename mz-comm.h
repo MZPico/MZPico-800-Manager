@@ -43,6 +43,7 @@
 #define cmdX_CLOUDMAX   0x9B
 #define cmdX_WIFISET    0x9C
 #define cmdX_CARDINFO   0x9D
+#define cmdX_WIFISCAN   0x9E
 
 #define UC_FA_READ 0x01
 #define UC_FA_CREATE_WRITE 0x0A   // FA_WRITE | FA_CREATE_ALWAYS
@@ -97,6 +98,7 @@ extern char error_description[ERROR_DESCRIPTION_LN];
 
 // Low-level transport (also usable by other Z80 programs)
 void uc_cmd(uint8_t command);
+uint8_t check_error(uint8_t *st);          // waits out IN_PROGRESS (spinner, ESC), nonzero + error_description on ERROR
 void uc_wr(uint8_t data);
 uint8_t uc_rd(void);
 void uc_status4(uint8_t *status);          // STSR, then the 4 status bytes
@@ -116,10 +118,8 @@ uint8_t get_wifi_status(void);
 uint8_t get_wifi_ip(uint8_t *ip);
 uint8_t wifi_ip_text(char *out);                    // "a.b.c.d" (16 bytes); nonzero = not connected
 void get_wifi_ssid(char *out);                      // configured SSID (33 bytes)
-uint8_t wifi_set(const char *ssid, const char *pass); // connect now, save to the ini; 6 = not saved
 uint8_t get_fw_version(char *out, uint8_t n);
 uint32_t get_cloud_max(void);
-uint8_t get_card_info(uint8_t *b);                  // CARDINFO: 64-byte record (firmware card_info.hpp); 0 = ok
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n); // first n bytes of a file
 uint8_t read_file(const char *path, uint8_t *buf, uint16_t n);     // first n bytes (short file: zeros)
 uint8_t write_file(const char *path, const uint8_t *buf, uint16_t n); // create/overwrite

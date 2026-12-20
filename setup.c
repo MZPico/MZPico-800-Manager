@@ -57,6 +57,68 @@ static uint32_t le32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+// ---- setup-only protocol clients (kept out of mz-comm: the explorer
+// links it and has little room) ----
+
+// CARDINFO (MZPico 0.7.0+): the 64-byte card record, layout in the
+// firmware's card_info.hpp; returns 0 and fills b[64]
+static uint8_t get_card_info(uint8_t *b) {
+  uint8_t st[4];
+  uint8_t r;
+  uc_cmd(cmdX_CARDINFO);
+  uc_status4(st);
+  r = check_error(st);
+  // older firmware answers "Not implemented" (error 1) or too little:
+  // say what would help; any other failure (ESC = 0xFE) keeps its text
+  if (r == 1 || (!r && (!(st[0] & UC_ST_OUTPUT) || st[2] < 64))) {
+    strcpy(error_description, "Needs firmware 0.7.0+");
+    return 1;
+  }
+  if (r) return 1;
+  uc_read(b, 64);
+  return 0;
+}
+
+// WIFISET: the Pico leaves its network and joins this one (empty password
+// = open network), and saves both into [cloud] of the loaded mzpico.ini.
+// Returns the error code: 0 ok, 6 (FatFS) = switched but not saved.
+static uint8_t wifi_set(const char *ssid, const char *pass) {
+  uint8_t st[4];
+  uc_cmd(cmdX_WIFISET); uc_wstr(ssid); uc_wstr(pass);
+  uc_status4(st);
+  return check_error(st);
+}
+
+#define MAX_NETS 16
+typedef struct {
+  char name[33];
+  int8_t rssi;          // dBm
+  uint8_t auth;         // 0 = open
+} NET_ENTRY;
+static NET_ENTRY nets[MAX_NETS];
+
+// WIFISCAN: the Pico scans (~2-4 s, spinner; ESC stops waiting), then
+// streams one 36-byte record per network, strongest first. Returns the
+// count, 0xFF on error (error_description).
+static uint8_t wifi_scan(void) {
+  uint8_t st[4];
+  uint8_t rec[36];
+  uint8_t n = 0;
+  uc_cmd(cmdX_WIFISCAN);
+  uc_status4(st);
+  if (check_error(st)) return 0xFF;
+  while ((st[0] & UC_ST_STREAM) && n < MAX_NETS) {
+    uc_read(rec, 36);
+    rec[32] = 0;
+    strcpy(nets[n].name, (char *)rec);
+    nets[n].rssi = (int8_t)rec[33];
+    nets[n].auth = rec[34];
+    n++;
+    uc_status4(st);
+  }
+  return n;
+}
+
 // ---- frame ----
 
 // Characters and attributes: an input field leaves its own colors behind
@@ -210,37 +272,100 @@ static void page_wifi(void) {
   if (st == WIFI_STATUS_CONNECTED) row(6, "REST API ", "port 8080");
 }
 
-// Network name and password, then the Pico joins that network at once
-// and keeps it in mzpico.ini [cloud]. Waits up to ~60 s for the outcome;
-// ESC stops waiting (the Pico keeps trying). The firmware validates the
-// lengths (SSID 1-32, password 0 or 8-63; empty = open network).
+// Signal as four bars: -55 dBm and up = 4, -65 = 3, -75 = 2, else 1
+static void bars(char *o, int8_t rssi) {
+  uint8_t n = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1, i;
+  for (i = 0; i < 4; i++) o[i] = i < n ? '#' : '-';
+  o[4] = 0;
+}
+
+// One list row: name (18), signal bars, "open" for networks without a
+// password; the current network is marked with '*' before its name
+static void net_row(uint8_t y, uint8_t i, uint8_t sel, const char *current) {
+  char line[PAGE_W + 1];
+  uint8_t ln;
+  memset(line, ' ', PAGE_W); line[PAGE_W] = 0;
+  line[0] = strcmp(nets[i].name, current) ? ' ' : '*';
+  ln = strlen(nets[i].name); if (ln > 17) ln = 17;
+  memcpy(line + 1, nets[i].name, ln);
+  bars(line + 19, nets[i].rssi);
+  line[23] = ' ';
+  if (!nets[i].auth) memcpy(line + 24, "open", 4);
+  put_multi_attr_xy(PAGE_X, y, i == sel ? ATTR_SEL : ATTR_BODY, PAGE_W);
+  put_str_xy(PAGE_X, y, line);
+}
+
+// Pick a network from a scan (or "Other network..." to type a name).
+// Returns 0 = cancelled, 1 = ssid filled (open network: *open = 1).
+static uint8_t pick_network(char *ssid, uint8_t *open) {
+  char current[33];
+  uint8_t n, i, k, sel = 0, top = 4;
+
+  get_wifi_ssid(current);
+  page_clear();
+  row(3, "", "Scanning...");
+  footer("ESC stop waiting");
+  n = wifi_scan();
+  if (n == 0xFF) { row(3, "", error_description); footer("any key"); wait_key(); return 0; }
+  row(3, "Pick a network:", "");
+  footer("Up/Dn select   CR connect   ESC back");
+  for (;;) {
+    for (i = 0; i < n; i++) net_row(top + i, i, sel, current);
+    put_multi_attr_xy(PAGE_X, top + n, sel == n ? ATTR_SEL : ATTR_BODY, PAGE_W);
+    put_multi_char_xy(PAGE_X, top + n, ' ', PAGE_W);
+    put_str_xy(PAGE_X + 1, top + n, "Other network...");
+    k = wait_key();
+    if (k == 0x1b) return 0;
+    if (k == 0x12 && sel) sel--;
+    else if (k == 0x11 && sel < n) sel++;
+    else if (k == 0x0d || k == 0x0a) break;
+  }
+  page_clear();
+  if (sel == n) {                      // hidden or not heard: type the name
+    strcpy(ssid, current);
+    row(3, "Network name:", "");
+    footer("CR ok   ESC cancel   SHIFT uppercase");
+    if (!input_line(PAGE_X, 4, PAGE_W, ssid, 33) || !ssid[0]) return 0;
+    *open = 0;
+    return 1;
+  }
+  strcpy(ssid, nets[sel].name);
+  *open = !nets[sel].auth;
+  return 1;
+}
+
+// Pick (or type) a network, the password for a secured one, then the Pico
+// joins it at once and keeps it in mzpico.ini [cloud]. Waits up to ~60 s
+// for the outcome; ESC stops waiting (the Pico keeps trying). The firmware
+// validates the lengths (SSID 1-32, password 0 or 8-63).
 static void wifi_change(void) {
   char ssid[33];
   char pass[64];
   char line[40];
-  uint8_t i, st = 0xff, t;
+  uint8_t i, st = 0xff, t, open;
 
-  get_wifi_ssid(ssid);
+  if (!pick_network(ssid, &open)) return;
   pass[0] = 0;
-  footer("CR ok   ESC cancel   SHIFT uppercase");
-  row(9, "Network name:", "");
-  if (!input_line(PAGE_X, 10, PAGE_W, ssid, sizeof(ssid))) return;
-  row(12, "Password (none = open):", "");
-  if (!input_line(PAGE_X, 13, PAGE_W, pass, sizeof(pass))) return;
+  row(6, "Network  ", ssid);
+  if (!open) {
+    row(8, "Password (none = open):", "");
+    footer("CR ok   ESC cancel   SHIFT uppercase");
+    if (!input_line(PAGE_X, 9, PAGE_W, pass, sizeof(pass))) return;
+  }
   i = wifi_set(ssid, pass);
-  if (i && i != 6) { row(15, "", error_description); wait_key(); return; }
+  if (i && i != 6) { row(11, "", error_description); footer("any key"); wait_key(); return; }
   // switched but not written: stays on screen next to the outcome
-  if (i) row(18, "", "Not saved to mzpico.ini");
+  if (i) row(14, "", "Not saved to mzpico.ini");
   footer("ESC stop waiting");
-  row(15, "", "Connecting...");
+  row(11, "", "Connecting...");
   for (t = 0; t < 240; t++) {          // ~0.25 s per check
     for (i = 0; i < 250; i++) if (inkey() == 0x1b) t = 250;
     st = get_wifi_status();
     // CONNECTED only once the Pico has dropped the old network
     if (st == WIFI_STATUS_ERROR || (st == WIFI_STATUS_CONNECTED && t >= 4)) break;
   }
-  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) { row(15, "", "Connected"); row(16, "IP       ", line); }
-  else row(15, "", st == WIFI_STATUS_ERROR ? "Failed: check name/password" : "Still connecting");
+  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) { row(11, "", "Connected"); row(12, "IP       ", line); }
+  else row(11, "", st == WIFI_STATUS_ERROR ? "Failed: check name/password" : "Still connecting");
   footer("any key");
   wait_key();
 }
