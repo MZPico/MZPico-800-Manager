@@ -555,7 +555,7 @@ static const char sharp_hi[49] = {
 // A key from inkey() as printable ASCII, 0 when it has none
 static uint8_t key_ascii(uint8_t k) {
   if (k >= 'A' && k <= 'Z') return k ^ 0x20;
-  if (k >= 0x20 && k <= 0x5d) return k;
+  if (k >= 0x20 && k <= 0x5e) return k;          // 0x5E: the up-arrow key, ASCII caret
   if (k == 0x80) return '}';
   if (k >= 0x90 && k <= 0xc0) return (uint8_t)sharp_hi[k - 0x90];
   return 0;

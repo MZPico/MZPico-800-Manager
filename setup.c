@@ -34,7 +34,9 @@ static void wifi_setup(void) {
   if (!input_line(2, 15, 36, pass, sizeof(pass))) return;
   i = wifi_set(ssid, pass);
   if (i && i != 6) { put_str_xy(2, 17, error_description); wait_key(); return; }
-  put_str_xy(2, 17, i ? "Connecting (not saved to the ini)" : "Connecting...  ESC stops waiting");
+  // switched but not written: stays on screen next to the outcome
+  if (i) put_str_xy(2, 18, "Not saved to mzpico.ini");
+  put_str_xy(2, 17, "Connecting...  ESC stops waiting");
   for (t = 0; t < 240; t++) {          // ~0.25 s per check
     for (i = 0; i < 250; i++) if (inkey() == 0x1b) t = 250;
     st = get_wifi_status();
