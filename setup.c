@@ -1111,9 +1111,10 @@ typedef struct {
   uint8_t chan;                  // test sound: 0-2 tone, 3 noise, 4 beeper
   uint8_t val, saved;
   uint8_t y;                     // screen row (a blank line between devices)
+  uint8_t port;                  // the section's PSG port, for the test sound
 } SND_ROW;
 static SND_ROW snd[MAX_SND];
-static uint8_t snd_n, snd_y;
+static uint8_t snd_n, snd_y, snd_port;
 
 static const char *const psg_keys[5] = { "volume", "tone0_pan", "tone1_pan", "tone2_pan", "noise_pan" };
 static const char *const psg_labels[5] = { "Volume", "Tone 1", "Tone 2", "Tone 3", "Noise" };
@@ -1162,17 +1163,33 @@ static uint8_t key_level(const char *key) {
 
 static void snd_add(const char *sec, const char *key, const char *label, uint8_t ctrl, uint8_t pan, uint8_t chan) {
   SND_ROW *r;
-  if (snd_n >= MAX_SND) return;
+  if (snd_n >= MAX_SND || snd_y >= MSG_Y) return;       // never over the message row
   r = &snd[snd_n++];
   strncpy(r->sec, sec, 31); r->sec[31] = 0;
   strcpy(r->key, key);
   strcpy(r->label, label);
   r->ctrl = ctrl; r->pan = pan; r->chan = chan;
   r->y = snd_y++;
+  r->port = snd_port;
   r->val = r->saved = key_level(key);
 }
 
-// The psg/ctc sections of the ini that this board runs (usable, enabled)
+// The section's base_port (the PSG's port: its first and only one), read
+// like the firmware reads it (parse_num); the default 0xF2 otherwise
+static uint8_t base_port_of(void) {
+  uint8_t i;
+  uint32_t v;
+  for (i = 0; i < keys_n; i++)
+    if (keys[i].set && same(keys[i].key, "base_port")) {
+      if (!parse_num(keys[i].value, &v)) return 0xF2;
+      if (v > 255) return 0xF2;
+      return (uint8_t)v;
+    }
+  return 0xF2;
+}
+
+// The psg/ctc sections of the ini that this board runs (usable, enabled).
+// 1 = a listing failed (error_description); 0 with snd_n == 0 = none
 static uint8_t load_sound(void) {
   uint8_t i, j, pan, chan;
   snd_n = 0;
@@ -1180,9 +1197,10 @@ static uint8_t load_sound(void) {
   if (load_secs()) return 1;
   for (i = 0; i < secs_n; i++) {
     if ((secs[i].flags & 6) != 2) continue;          // other board or enabled=false
-    if (snd_n) snd_y++;                              // gap before the next device
     if (same(secs[i].type, "psg")) {
-      if (load_keys(secs[i].name, "psg")) continue;
+      if (load_keys(secs[i].name, "psg")) return 1;
+      if (snd_n) snd_y++;                            // gap after the previous device
+      snd_port = base_port_of();
       for (j = 0; j < 5; j++) {
         // plain ifs: sccz80 miscompiles a comparison used as a value
         pan = 0; chan = 0;
@@ -1190,7 +1208,9 @@ static uint8_t load_sound(void) {
         snd_add(secs[i].name, psg_keys[j], psg_labels[j], j, pan, chan);
       }
     } else if (same(secs[i].type, "ctc")) {
-      if (load_keys(secs[i].name, "ctc")) continue;
+      if (load_keys(secs[i].name, "ctc")) return 1;
+      if (snd_n) snd_y++;
+      snd_port = 0xF2;
       snd_add(secs[i].name, "volume", "Beeper", 0, 0, 4);
       snd_add(secs[i].name, "pan", "Bp pan", 1, 1, 4);
     }
@@ -1271,23 +1291,28 @@ static uint8_t audio_set(SND_ROW *r) {
   return check_error(st);
 }
 
-// The level into mzpico.ini - once per row visit, not per key repeat
-static void snd_save(SND_ROW *r) {
+// The level into mzpico.ini - once per row visit, not per key repeat.
+// 1 = not saved (the error is on MSG_Y, the level still pending)
+static uint8_t snd_save(SND_ROW *r) {
   char num[4];
-  if (r->val == r->saved) return;
+  if (r->val == r->saved) return 0;
   dec(num, r->val);                    // 0-100: fits num[4]
-  if (set_config(r->sec, r->key, num)) { row(20, "", error_description); return; }
+  if (set_config(r->sec, r->key, num)) { row(MSG_Y, "", error_description); return 1; }
   r->saved = r->val;
-  row(20, "", "Saved");
+  row(MSG_Y, "", "Saved");
+  return 0;
 }
 
-static void psg_out(uint8_t v) __naked {
+// psg_out(port, value): OUT (C),A with C = the PSG port
+static void psg_out(uint8_t port, uint8_t v) __naked {
   __asm
     push iy
     ld iy, 4
     add iy, sp
+    ld c, (iy+2)
+    ld b, 0
     ld a, (iy+0)
-    out (0xf2), a
+    out (c), a
     pop iy
     ret
   __endasm;
@@ -1297,23 +1322,23 @@ static void psg_out(uint8_t v) __naked {
 // same port writes), then muted again; the beeper rows use the monitor beep
 static void snd_test(SND_ROW *r) {
   uint16_t i;
-  uint8_t ch = r->chan;
+  uint8_t ch = r->chan, p = r->port;
   if (ch == 4) { beep(); return; }
-  if (ch == 3) { psg_out(0xe4); psg_out(0xf0); }                       // white noise, full
+  if (ch == 3) { psg_out(p, 0xe4); psg_out(p, 0xf0); }                 // white noise, full
   else {
-    psg_out(0x80 | (ch << 5) | 0x0e);                                  // ~440 Hz (N = 254)
-    psg_out(0x0f);
-    psg_out(0x90 | (ch << 5));                                         // full volume
+    psg_out(p, 0x80 | (ch << 5) | 0x0e);                               // ~440 Hz (N = 254)
+    psg_out(p, 0x0f);
+    psg_out(p, 0x90 | (ch << 5));                                      // full volume
   }
   for (i = 0; i < 400; i++) inkey();
-  if (ch == 3) psg_out(0xff);                                          // mute
-  else psg_out(0x9f | (ch << 5));
+  if (ch == 3) psg_out(p, 0xff);                                       // mute
+  else psg_out(p, 0x9f | (ch << 5));
 }
 
 // CR on the Sound page: Up/Down picks a slider, Left/Right moves it by 5
 // (SHIFT: by 1) and the card plays it at once; leaving the row saves it
 static void sound_focus(void) {
-  uint8_t k, sel = 0, step;
+  uint8_t k, sel = 0, step, old;
   SND_ROW *r;
   if (!snd_n) return;
   key_release();                       // the CR that entered the page
@@ -1324,6 +1349,7 @@ static void sound_focus(void) {
     // inkey, not wait_key: a held key repeats like in BASIC
     while (!(k = inkey()));
     if (k == 0x14 || k == 0x13) {
+      old = r->val;
       step = 5;
       if (key_shift) step = 1;
       if (k == 0x14) {
@@ -1331,14 +1357,24 @@ static void sound_focus(void) {
       } else {
         if (r->val + step < 100) r->val = r->val + step; else r->val = 100;
       }
-      if (audio_set(r)) row(20, "", error_description);
+      // a level the card did not take is neither shown nor saved
+      if (audio_set(r)) { r->val = old; row(MSG_Y, "", error_description); }
       continue;
     }
     if (k == 'T' || k == 't') { snd_test(r); continue; }
-    snd_save(r);
-    if (k == 0x1b || k == 0x0d || k == 0x0a) { snd_row(sel, 0); return; }
-    if (k == 0x12 && sel) { snd_row(sel, 0); sel--; }
-    else if (k == 0x11 && sel + 1 < snd_n) { snd_row(sel, 0); sel++; }
+    // only leaving the row saves it: ESC/CR leave the page, Up/Down the row
+    if (k == 0x1b || k == 0x0d || k == 0x0a) {
+      if (snd_save(r)) continue;          // not saved: stay, the error stays visible
+      snd_row(sel, 0);
+      return;
+    }
+    if (k == 0x12 && sel) {
+      if (snd_save(r)) continue;
+      snd_row(sel, 0); sel--;
+    } else if (k == 0x11 && sel + 1 < snd_n) {
+      if (snd_save(r)) continue;
+      snd_row(sel, 0); sel++;
+    }
   }
 }
 
