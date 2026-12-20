@@ -471,11 +471,16 @@ static void config_copy(void) {
   cfg_path(src, cfg_used, "mzpico.ini");
   cfg_path(dst, v, "mzpico.ini");
   cfg_path(bak, v, "mzpico.bak");
+  uint8_t moved = 0;
   if (cfg_files & (v == 1 ? 1 : 2)) {
     fs_unlink(bak);                     // no older backup is fine
     r = fs_rename(dst, bak);
+    moved = !r;
   }
-  if (!r) r = copy_file(src, dst);
+  if (!r) {
+    r = copy_file(src, dst);            // the card removes a partial copy
+    if (r && moved) fs_rename(bak, dst);   // put the old one back
+  }
   outcome(r, "Copied");
 }
 
@@ -489,8 +494,11 @@ static void config_restore(void) {
   cfg_path(tmp, cfg_used, "mzpico.tmp");
   fs_unlink(tmp);
   r = fs_rename(ini, tmp);
-  if (!r) r = fs_rename(bak, ini);
-  if (!r) r = fs_rename(tmp, bak);
+  if (!r) {
+    r = fs_rename(bak, ini);
+    if (r) fs_rename(tmp, ini);         // never leave the volume without mzpico.ini
+    else r = fs_rename(tmp, bak);
+  }
   outcome(r, "Swapped: restart to use it");
 }
 
@@ -524,21 +532,35 @@ _d2_inner:
   __endasm;
 }
 
-// The card flushes, reboots and reads mzpico.ini again; the Z80 keeps
-// running, waits without touching the card, then loads the boot menu
-// from it. If the screen freezes on a Deluxe board, RESET recovers
-// (the card is up by then: an ordinary soft reset).
+// The card answers, then flushes, reboots and reads mzpico.ini again;
+// the Z80 keeps running and waits without touching the card. The new card
+// is the one reporting a restart count one higher (CARDINFO offset 55) -
+// the old one keeps answering with the old count while it flushes, and
+// the reads in between may be garbage. Then the boot menu is loaded from
+// it. If the screen freezes on a Deluxe board, RESET recovers (the card is
+// up by then: an ordinary soft reset).
 static void restart_card(void) {
   uint8_t st[4];
+  uint8_t b[64];
+  uint8_t count, tries;
   if (!confirm("Restart the card? Y/N")) return;
+  if (get_card_info(b)) { outcome(1, ""); return; }
+  count = b[0] >= 2 ? b[55] + 1 : 0;
   uc_cmd(cmdX_RESTART);
   uc_status4(st);
   if (check_error(st)) { outcome(1, ""); return; }
   row(17, "", "Restarting...");
   row(18, "", "If this freezes: RESET");
   footer("");
-  delay_2s();
-  mount_entry("@menu");
+  for (tries = 0; tries < 9; tries++) {    // ~2 s each: up to ~18 s
+    delay_2s();
+    if (!get_card_info(b) && b[0] >= 2 && b[55] == count) break;
+  }
+  if (tries == 9 || mount_entry("@menu")) {
+    row(17, "", "The card did not answer:");
+    row(18, "", "press RESET");
+    for (;;) ;
+  }
   beep();
   read_and_execute();
 }
