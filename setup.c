@@ -19,10 +19,10 @@
 #define ATTR_SEL   0x16      // selected page
 #define ATTR_LABEL 0x61      // cyan labels
 #define LIST_X 1
-#define LIST_W 10
-#define SEP_X 11
-#define PAGE_X 13
-#define PAGE_W 26            // columns 13..38
+#define LIST_W 8
+#define SEP_X 9
+#define PAGE_X 11
+#define PAGE_W 28            // columns 11..38
 
 // ---- small formatting helpers (no printf: ~770 bytes) ----
 
@@ -59,9 +59,13 @@ static uint32_t le32(const uint8_t *p) {
 
 // ---- frame ----
 
+// Characters and attributes: an input field leaves its own colors behind
 static void page_clear(void) {
   uint8_t y;
-  for (y = 2; y < 23; y++) put_multi_char_xy(PAGE_X - 1, y, ' ', PAGE_W + 1);
+  for (y = 2; y < 23; y++) {
+    put_multi_char_xy(PAGE_X - 1, y, ' ', PAGE_W + 1);
+    put_multi_attr_xy(PAGE_X - 1, y, ATTR_BODY, PAGE_W + 1);
+  }
 }
 
 // label at PAGE_X, value right after it (cut to the panel)
@@ -69,6 +73,7 @@ static void row(uint8_t y, const char *label, const char *value) {
   char v[PAGE_W + 1];
   uint8_t ln = strlen(label);
   put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
+  put_multi_attr_xy(PAGE_X, y, ATTR_BODY, PAGE_W);
   put_str_attr_xy(PAGE_X, y, label, ATTR_LABEL);
   strncpy(v, value, PAGE_W - ln); v[PAGE_W - ln] = 0;
   put_str_xy(PAGE_X + ln, y, v);
@@ -134,9 +139,13 @@ static void page_card(void) {
   page_clear();
   if (get_card_info(b)) { row(y, "", error_description); return; }
 
-  // the firmware version (REV text without its "MZPico " prefix)
+  // the firmware version: the REV text's second word ("MZPico v0.7.0
+  // Deluxe W"; the board is the next line)
   if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
-  row(y++, "Firmware ", strncmp(line, "MZPico ", 7) ? line : line + 7);
+  o = strncmp(line, "MZPico ", 7) ? line : line + 7;
+  m = strchr(o, ' ');
+  if (m) *(char *)m = 0;
+  row(y++, "Firmware ", o);
   strcpy(line, (b[1] & 1) ? "Deluxe" : "Frugal");
   if (b[1] & 0x80) strcat(line, ", Pico W");
   row(y++, "Board    ", line);
@@ -157,11 +166,12 @@ static void page_card(void) {
   row(y++, "Config   ", b[3] == 1 ? "sd:/mzpico.ini" : b[3] == 2 ? "flash:/mzpico.ini" : "none (defaults)");
 
   y++;
-  o = size_text(line, le32(b + 20)); strcpy(o, ", "); o = size_text(o + 2, le32(b + 24)); strcpy(o, " free");
-  row(y++, "flash:/  ", line);
+  size_text(line, le32(b + 20)); row(y++, "flash:/  ", line);
+  size_text(line, le32(b + 24)); row(y++, "  free   ", line);
+  y++;
   if (!b[28]) { row(y++, "sd:/     ", "no card"); return; }
-  o = size_text(line, le32(b + 30)); strcpy(o, ", "); o = size_text(o + 2, le32(b + 34)); strcpy(o, " free");
-  row(y++, "sd:/     ", line);
+  size_text(line, le32(b + 30)); row(y++, "sd:/     ", line);
+  size_text(line, le32(b + 34)); row(y++, "  free   ", line);
   // card identity from its CID register (fakes copy famous IDs)
   m = sd_maker(b[38]);
   if (m) strcpy(line, m); else { strcpy(line, "maker "); hex2(line + 6, b[38]); }
@@ -197,7 +207,7 @@ static void page_wifi(void) {
   row(4, "State    ", st <= WIFI_STATUS_ERROR ? wifi_state_text[st] : "-");
   if (wifi_ip_text(line)) strcpy(line, "-");
   row(5, "IP       ", line);
-  if (st == WIFI_STATUS_CONNECTED) { strcat(line, ":8080"); row(6, "REST API ", line); }
+  if (st == WIFI_STATUS_CONNECTED) row(6, "REST API ", "port 8080");
 }
 
 // Network name and password, then the Pico joins that network at once
@@ -220,7 +230,7 @@ static void wifi_change(void) {
   i = wifi_set(ssid, pass);
   if (i && i != 6) { row(15, "", error_description); wait_key(); return; }
   // switched but not written: stays on screen next to the outcome
-  if (i) row(16, "", "Not saved to mzpico.ini");
+  if (i) row(18, "", "Not saved to mzpico.ini");
   footer("ESC stop waiting");
   row(15, "", "Connecting...");
   for (t = 0; t < 240; t++) {          // ~0.25 s per check
@@ -229,7 +239,7 @@ static void wifi_change(void) {
     // CONNECTED only once the Pico has dropped the old network
     if (st == WIFI_STATUS_ERROR || (st == WIFI_STATUS_CONNECTED && t >= 4)) break;
   }
-  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) row(15, "Connected, IP ", line);
+  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) { row(15, "", "Connected"); row(16, "IP       ", line); }
   else row(15, "", st == WIFI_STATUS_ERROR ? "Failed: check name/password" : "Still connecting");
   footer("any key");
   wait_key();
@@ -241,7 +251,7 @@ static void wifi_change(void) {
 static const char *const page_name[PAGES] = { "Card", "WiFi" };
 static const char *const page_keys[PAGES] = {
   "Up/Dn page   R refresh   ESC menu",
-  "Up/Dn page   W change network   ESC"
+  "Up/Dn page   CR change network   ESC"
 };
 
 static void draw_page(uint8_t p) {
@@ -278,6 +288,6 @@ void main(void) {
     if (k == 0x12 && sel) { sel--; draw_list(count, sel); draw_page(sel); continue; }
     if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
     if (sel == 0 && (k == 'R' || k == 'r')) draw_page(sel);
-    if (sel == 1 && (k == 'W' || k == 'w')) { wifi_change(); draw_page(sel); }
+    if (sel == 1 && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
   }
 }
