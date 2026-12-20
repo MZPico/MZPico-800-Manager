@@ -408,8 +408,12 @@ uint8_t get_card_info(uint8_t *b) {
 
   uc_cmd(cmdX_CARDINFO);
   uc_status4(st);
-  if (check_error(st)) return 1;
-  if (!(st[0] & UC_ST_OUTPUT) || st[2] < 64) { strcpy(error_description, "Needs firmware 0.7.0+"); return 1; }
+  // older firmware: "Not implemented" (error 1) - say what would help
+  if (check_error(st) == 1 || (!(st[0] & UC_ST_ERROR) && (!(st[0] & UC_ST_OUTPUT) || st[2] < 64))) {
+    strcpy(error_description, "Needs firmware 0.7.0+");
+    return 1;
+  }
+  if (st[0] & UC_ST_ERROR) return 1;
   uc_read(b, 64);
   return 0;
 }

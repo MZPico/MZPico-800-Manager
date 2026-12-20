@@ -273,9 +273,10 @@ void main(void) {
 
   machine_mode_700();
   console_init();
-  // WiFi pages only on WiFi boards
+  // WiFi pages only on WiFi boards: NOT_SUPPORTED says so; a failed read
+  // (0xFF) is not proof, and the WiFi page then just shows "-"
   k = get_wifi_status();
-  count = (k == WIFI_STATUS_NOT_SUPPORTED || k == 0xFF) ? 1 : PAGES;
+  count = k == WIFI_STATUS_NOT_SUPPORTED ? 1 : PAGES;
   draw_frame();
   draw_list(count, sel);
   draw_page(sel);
