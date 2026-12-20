@@ -133,6 +133,14 @@ void uc_wstr(const char *s) {
 
 // ---------------- errors ----------------
 
+// v in decimal at o; returns the end (not terminated)
+static char *u8dec(char *o, uint8_t v) {
+  if (v >= 100) *o++ = '0' + v / 100;
+  if (v >= 10) *o++ = '0' + v / 10 % 10;
+  *o++ = '0' + v % 10;
+  return o;
+}
+
 static const char *fatfs_text(uint8_t code) {
   switch (code) {
     case 1: return "Disk error";
@@ -192,7 +200,14 @@ static uint8_t check_error(uint8_t *st) {
     case 5: strcpy(error_description, "Device busy"); break;
     case 6: strncpy(error_description, fatfs_text(st[3]), ERROR_DESCRIPTION_LN - 1); break;
     case 7: strncpy(error_description, cloud_text(st[3]), ERROR_DESCRIPTION_LN - 1); break;
-    default: sprintf(error_description, "Error %d/%d", st[2], st[3]); break;
+    default: {                          // "Error %d/%d" (no printf: see dec3 in explorer.c)
+      char *o;
+      strcpy(error_description, "Error ");
+      o = u8dec(error_description + 6, st[2]);
+      *o++ = '/';
+      *u8dec(o, st[3]) = 0;
+      break;
+    }
   }
   error_description[ERROR_DESCRIPTION_LN - 1] = 0;
   return st[2] ? st[2] : 0xff;
