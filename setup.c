@@ -590,15 +590,448 @@ static void config_focus(void) {
   }
 }
 
+// ---- Options page: every mzpico.ini setting ----
+// The firmware knows which keys each section type has (INI 0x9F mode 1,
+// its catalog) and parses the loaded ini (modes 2/3); changes go through
+// SETCONFIG, which rewrites that one line of the file. Nothing takes
+// effect before the card restarts (Config page).
+
+#define cmdX_INI 0x9F
+#define INI_REC 112
+#define T_STRING 0
+#define T_BOOL 1
+#define T_INT 2
+#define T_CHOICE 3
+#define T_PATH 4
+#define T_PORT 5
+
+#define MAX_SECS 16
+typedef struct { char name[32]; char type[12]; uint8_t flags; } SEC_ENTRY;   // flags: 1 known, 2 usable, 4 disabled
+static SEC_ENTRY secs[MAX_SECS];
+static uint8_t secs_n;
+
+#define MAX_TYPES 12
+typedef struct { char name[12]; uint8_t device; char desc[29]; } TYPE_ENTRY;
+static TYPE_ENTRY types[MAX_TYPES];
+static uint8_t types_n;
+
+#define MAX_KEYS 28
+typedef struct {
+  char key[20];
+  uint8_t type;
+  int32_t min, max;
+  char dflt[16];
+  char choices[24];
+  char desc[29];
+  char value[64];
+  uint8_t set;            // the ini defines it
+} KEY_ENTRY;
+static KEY_ENTRY keys[MAX_KEYS];
+static uint8_t keys_n;
+static uint8_t rec[INI_REC];
+
+static char lc(char c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static uint8_t same(const char *a, const char *b) {
+  while (*a && lc(*a) == lc(*b)) { a++; b++; }
+  return !*a && !*b;
+}
+static void cpy(char *d, const uint8_t *s, uint8_t n) {   // n-byte field, d holds n + 1
+  memcpy(d, s, n); d[n] = 0;
+}
+
+// Starts an INI stream: 0 = ok and the first record (if any) waits
+static uint8_t ini_open(uint8_t mode, const char *arg, uint8_t *st) {
+  uc_cmd(cmdX_INI);
+  uc_wr(mode);
+  uc_wstr(arg);
+  uc_status4(st);
+  if (check_error(st) == 1) { strcpy(error_description, "Needs firmware 0.7.0+"); return 1; }
+  return (st[0] & UC_ST_ERROR) ? 1 : 0;
+}
+
+static uint8_t load_secs(void) {
+  uint8_t st[4];
+  secs_n = 0;
+  if (ini_open(2, "", st)) return 1;
+  while ((st[0] & UC_ST_STREAM) && secs_n < MAX_SECS) {
+    uc_read(rec, INI_REC);
+    cpy(secs[secs_n].name, rec, 31);
+    cpy(secs[secs_n].type, rec + 32, 11);
+    secs[secs_n].flags = rec[44];
+    secs_n++;
+    uc_status4(st);
+  }
+  return 0;
+}
+
+static uint8_t load_types(void) {
+  uint8_t st[4];
+  types_n = 0;
+  if (ini_open(0, "", st)) return 1;
+  while ((st[0] & UC_ST_STREAM) && types_n < MAX_TYPES) {
+    uc_read(rec, INI_REC);
+    cpy(types[types_n].name, rec, 11);
+    types[types_n].device = rec[13];
+    cpy(types[types_n].desc, rec + 14, 28);
+    types_n++;
+    uc_status4(st);
+  }
+  return 0;
+}
+
+// The catalog keys of the section's type, then the values in the file;
+// keys the catalog does not know are added raw
+static uint8_t load_keys(const char *sec, const char *type) {
+  uint8_t st[4], i;
+  KEY_ENTRY *k;
+  keys_n = 0;
+  if (ini_open(1, type, st)) return 1;
+  while ((st[0] & UC_ST_STREAM) && keys_n < MAX_KEYS) {
+    uc_read(rec, INI_REC);
+    k = &keys[keys_n++];
+    cpy(k->key, rec, 19);
+    k->type = rec[20];
+    k->min = (int32_t)le32(rec + 21);
+    k->max = (int32_t)le32(rec + 25);
+    cpy(k->dflt, rec + 29, 15);
+    cpy(k->choices, rec + 45, 23);
+    cpy(k->desc, rec + 69, 28);
+    k->value[0] = 0;
+    k->set = 0;
+    uc_status4(st);
+  }
+  if (ini_open(3, sec, st)) return 1;
+  while (st[0] & UC_ST_STREAM) {
+    uc_read(rec, INI_REC);
+    rec[31] = 0;
+    for (i = 0; i < keys_n; i++) if (same(keys[i].key, (char *)rec)) break;
+    if (i == keys_n) {
+      if (keys_n == MAX_KEYS) { uc_status4(st); continue; }
+      k = &keys[keys_n++];
+      cpy(k->key, rec, 19);
+      k->type = T_STRING;
+      k->min = k->max = 0;
+      k->dflt[0] = 0; k->choices[0] = 0;
+      strcpy(k->desc, "Not in the catalog");
+    }
+    cpy(keys[i].value, rec + 32, 63);
+    keys[i].set = 1;
+    uc_status4(st);
+  }
+  return 0;
+}
+
+// ---- one scrolling list for both levels ----
+#define L_Y 4                    // first list row
+#define L_ROWS 14                // rows 4..17
+#define DESC_Y 19
+#define MSG_Y 20
+#define ASK_Y 21
+
+static void msg(const char *t) { row(MSG_Y, "", t); }
+
+static uint8_t ask(const char *q) {
+  uint8_t k;
+  row(ASK_Y, "", q);
+  footer("Y yes   any other key no");
+  k = wait_key();
+  row(ASK_Y, "", "");
+  return k == 'Y' || k == 'y';
+}
+
+static uint8_t is_del(uint8_t k) { return k == 0x60 || k == 0x10 || k == 0x7f || k == 0x08; }
+
+// Moves sel with Up/Down and keeps it inside the window starting at *top
+static uint8_t list_key(uint8_t k, uint8_t *sel, uint8_t *top, uint8_t n) {
+  if (k == 0x12 && *sel) (*sel)--;
+  else if (k == 0x11 && *sel + 1 < n) (*sel)++;
+  else return 0;
+  if (*sel < *top) *top = *sel;
+  if (*sel >= *top + L_ROWS) *top = *sel - L_ROWS + 1;
+  return 1;
+}
+
+static void list_row(uint8_t y, const char *text, uint8_t attr) {
+  char v[PAGE_W + 1];
+  strncpy(v, text, PAGE_W); v[PAGE_W] = 0;
+  put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
+  put_multi_attr_xy(PAGE_X, y, attr, PAGE_W);
+  put_str_xy(PAGE_X, y, v);
+}
+
+// "name" padded to w, then t
+static void two_col(char *o, const char *a, uint8_t w, const char *t) {
+  uint8_t i = 0;
+  while (*a && i < w) o[i++] = *a++;
+  while (i < w) o[i++] = ' ';
+  strncpy(o + w, t, PAGE_W - w);
+  o[PAGE_W] = 0;
+}
+
+static const char *type_desc(const char *type) {
+  uint8_t i;
+  for (i = 0; i < types_n; i++) if (same(types[i].name, type)) return types[i].desc;
+  return 0;
+}
+
+// ---- level 2: the keys of one section ----
+
+static const char *shown_value(KEY_ENTRY *k) {
+  if (k->set) return k->value;
+  return k->dflt[0] ? k->dflt : "-";
+}
+
+static void draw_keys(uint8_t sel, uint8_t top) {
+  char line[PAGE_W + 1];
+  uint8_t i, n = keys_n + 1, y;
+  for (y = 0; y < L_ROWS; y++) {
+    i = top + y;
+    if (i >= n) { list_row(L_Y + y, "", ATTR_BODY); continue; }
+    if (i == keys_n) strcpy(line, " Add a key...");
+    else two_col(line, keys[i].key, 17, shown_value(&keys[i]));
+    // a default (not in the file) shows in the label color
+    list_row(L_Y + y, line, i == sel ? ATTR_SEL : (i < keys_n && !keys[i].set ? ATTR_LABEL : ATTR_BODY));
+  }
+  // the whole value of the selected key (the column cuts it), then what it is
+  if (sel < keys_n) { strcpy(line, "= "); strncat(line, shown_value(&keys[sel]), PAGE_W - 2); }
+  else line[0] = 0;
+  row(DESC_Y - 1, "", line);
+  row(DESC_Y, "", sel < keys_n ? keys[sel].desc : "A key the catalog lacks");
+}
+
+static uint8_t parse_num(const char *s, int32_t *out) {
+  int32_t v = 0;
+  uint8_t neg = 0, any = 0, hex = 0;
+  char c;
+  if (*s == '-') { neg = 1; s++; }
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { hex = 1; s += 2; }
+  while ((c = *s++)) {
+    c = lc(c);
+    if (c >= '0' && c <= '9') v = v * (hex ? 16 : 10) + (c - '0');
+    else if (hex && c >= 'a' && c <= 'f') v = v * 16 + (c - 'a' + 10);
+    else return 0;
+    any = 1;
+  }
+  *out = neg ? -v : v;
+  return any;
+}
+
+static uint8_t truthy(const char *v) {
+  return same(v, "true") || same(v, "1") || same(v, "yes") || same(v, "on") || same(v, "y");
+}
+
+// Next choice after cur in "a|b|c" (wraps)
+static void next_choice(char *out, const char *choices, const char *cur) {
+  const char *p = choices, *first = choices, *e;
+  uint8_t take = 0, n;
+  for (;;) {
+    e = strchr(p, '|');
+    n = e ? (uint8_t)(e - p) : (uint8_t)strlen(p);
+    if (take) { memcpy(out, p, n); out[n] = 0; return; }
+    if (strlen(cur) == n && !strncmp(p, cur, n)) take = 1;
+    if (!e) break;
+    p = e + 1;
+  }
+  e = strchr(first, '|');
+  n = e ? (uint8_t)(e - first) : (uint8_t)strlen(first);
+  memcpy(out, first, n); out[n] = 0;
+}
+
+// Writes key = value ("" deletes it); updates the entry and says so
+static void save_key(const char *sec, KEY_ENTRY *k, const char *value) {
+  if (set_config(sec, k->key, value)) { msg(error_description); return; }
+  strncpy(k->value, value, 63); k->value[63] = 0;
+  k->set = value[0] != 0;
+  msg("Saved: restart on Config");
+}
+
+static void edit_key(const char *sec, KEY_ENTRY *k) {
+  char v[64];
+  char t[PAGE_W + 1];
+  char *o;
+  int32_t n;
+  const char *cur = shown_value(k);
+  if (k->type == T_BOOL) {
+    save_key(sec, k, truthy(k->set ? k->value : k->dflt) ? "false" : "true");
+    return;
+  }
+  if (k->type == T_CHOICE) {
+    next_choice(v, k->choices, k->set ? k->value : k->dflt);
+    save_key(sec, k, strcmp(v, "auto") ? v : "");   // auto = the key omitted
+    return;
+  }
+  strcpy(v, k->set ? k->value : (cur[0] == '-' && !cur[1] ? "" : cur));
+  row(ASK_Y - 1, k->key, "");
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  if (!input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v))) { row(ASK_Y, "", ""); row(ASK_Y - 1, "", ""); return; }
+  row(ASK_Y, "", ""); row(ASK_Y - 1, "", "");
+  if ((k->type == T_INT || k->type == T_PORT) && v[0]) {
+    if (!parse_num(v, &n) || n < k->min || n > k->max) {
+      strcpy(t, "Range "); o = dec(t + 6, (uint32_t)k->min); *o++ = '-'; dec(o, (uint32_t)k->max);
+      msg(t);
+      return;
+    }
+  }
+  save_key(sec, k, v);
+}
+
+static void add_key(const char *sec) {
+  char name[20];
+  char v[64];
+  KEY_ENTRY *k;
+  if (keys_n == MAX_KEYS) { msg("No room for more keys"); return; }
+  name[0] = 0; v[0] = 0;
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  row(ASK_Y - 1, "Key name:", "");
+  if (!input_line(PAGE_X, ASK_Y, 19, name, sizeof(name)) || !name[0] || strchr(name, '=')) { row(ASK_Y - 1, "", ""); row(ASK_Y, "", ""); return; }
+  row(ASK_Y - 1, "Value:", "");
+  if (!input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v)) || !v[0]) { row(ASK_Y - 1, "", ""); row(ASK_Y, "", ""); return; }
+  row(ASK_Y - 1, "", ""); row(ASK_Y, "", "");
+  k = &keys[keys_n++];
+  strcpy(k->key, name);
+  k->type = T_STRING; k->min = k->max = 0; k->dflt[0] = 0; k->choices[0] = 0;
+  strcpy(k->desc, "Not in the catalog");
+  k->set = 0;
+  save_key(sec, k, v);
+  if (!k->set) keys_n--;               // not written
+}
+
+static void section_edit(const char *sec, const char *type) {
+  char t[PAGE_W + 1];
+  uint8_t k, sel = 0, top = 0;
+  page_clear();
+  strcpy(t, "["); strncat(t, sec, 24); strcat(t, "]");
+  row(3, "", t);
+  if (load_keys(sec, type)) { msg(error_description); footer("any key"); wait_key(); return; }
+  for (;;) {
+    draw_keys(sel, top);
+    footer("Up/Dn  CR edit  DEL default  ESC");
+    k = wait_key();
+    if (k == 0x1b) return;
+    if (list_key(k, &sel, &top, keys_n + 1)) { msg(""); continue; }
+    if (k == 0x0d || k == 0x0a) {
+      if (sel == keys_n) add_key(sec); else edit_key(sec, &keys[sel]);
+    } else if (is_del(k) && sel < keys_n && keys[sel].set) {
+      save_key(sec, &keys[sel], "");
+      if (!keys[sel].dflt[0] && !keys[sel].choices[0] && !strcmp(keys[sel].desc, "Not in the catalog")) {
+        // a raw key is gone from the list once deleted
+        for (k = sel; k + 1 < keys_n; k++) keys[k] = keys[k + 1];
+        keys_n--;
+      }
+    }
+  }
+}
+
+// ---- level 1: the sections ----
+
+static void draw_secs(uint8_t sel, uint8_t top) {
+  char line[PAGE_W + 1];
+  const char *d;
+  uint8_t i, n = secs_n + 1, y;
+  for (y = 0; y < L_ROWS; y++) {
+    i = top + y;
+    if (i >= n) { list_row(L_Y + y, "", ATTR_BODY); continue; }
+    if (i == secs_n) strcpy(line, " Add a section...");
+    else {
+      d = (secs[i].flags & 4) ? "(switched off)" : !(secs[i].flags & 1) ? "(unknown type)"
+        : !(secs[i].flags & 2) ? "(other board)" : type_desc(secs[i].type);
+      two_col(line, secs[i].name, 9, d ? d : "");
+    }
+    list_row(L_Y + y, line, i == sel ? ATTR_SEL : ATTR_BODY);
+  }
+  row(DESC_Y, "", sel < secs_n ? "CR: its settings" : "A device or [cloud]");
+}
+
+// A new section of a type: the type name, or type2, type3... for a second
+// device of the same type; [cloud]/[menu] exist at most once
+static void add_section(void) {
+  char name[16];
+  uint8_t sel = 0, top = 0, k, i, n;
+  if (load_types()) { msg(error_description); return; }
+  for (;;) {
+    for (k = 0; k < L_ROWS; k++) {
+      char line[PAGE_W + 1];
+      i = top + k;
+      if (i < types_n) {
+        two_col(line, types[i].name, 9, types[i].desc);
+        list_row(L_Y + k, line, i == sel ? ATTR_SEL : ATTR_BODY);
+      } else list_row(L_Y + k, "", ATTR_BODY);
+    }
+    row(DESC_Y, "", "Pick the type to add");
+    footer("Up/Dn select   CR add   ESC back");
+    k = wait_key();
+    if (k == 0x1b) return;
+    if (list_key(k, &sel, &top, types_n)) continue;
+    if (k == 0x0d || k == 0x0a) break;
+  }
+  strcpy(name, types[sel].name);
+  for (n = 2; ; n++) {
+    for (i = 0; i < secs_n; i++) if (same(secs[i].name, name)) break;
+    if (i == secs_n) break;
+    if (!types[sel].device) { msg("It is already there"); return; }
+    strcpy(name, types[sel].name);
+    dec(name + strlen(name), n);
+  }
+  if (types[sel].device) {
+    if (set_config(name, "enabled", "true")) { msg(error_description); return; }
+  }
+  // a [cloud]/[menu] appears once one of its keys is set
+  section_edit(name, types[sel].name);
+}
+
+static void page_options(void) {
+  uint8_t i;
+  page_clear();
+  if (load_secs() || load_types()) { row(3, "", error_description); return; }
+  row(3, "", "Sections of mzpico.ini:");
+  for (i = 0; i < secs_n && i < L_ROWS; i++) {
+    char line[PAGE_W + 1];
+    two_col(line, secs[i].name, 9, (secs[i].flags & 4) ? "(off)" : "");
+    list_row(L_Y + i, line, ATTR_BODY);
+  }
+}
+
+// CR on the Options page: Up/Down picks a section, CR opens its settings
+// (or adds one), DEL removes a section, ESC back to the page list
+static void options_focus(void) {
+  uint8_t k, sel = 0, top = 0;
+  if (load_secs() || load_types()) return;
+  for (;;) {
+    page_clear();
+    row(3, "", "Sections of mzpico.ini:");
+    if (sel > secs_n) sel = secs_n;
+    if (top > sel) top = sel;
+    draw_secs(sel, top);
+    footer("Up/Dn  CR open  DEL remove  ESC");
+    for (;;) {
+      k = wait_key();
+      if (k == 0x1b) return;
+      if (list_key(k, &sel, &top, secs_n + 1)) { draw_secs(sel, top); continue; }
+      break;
+    }
+    if (k == 0x0d || k == 0x0a) {
+      if (sel == secs_n) add_section();
+      else section_edit(secs[sel].name, secs[sel].type);
+    } else if (is_del(k) && sel < secs_n) {
+      if (ask("Remove the section? Y/N")) {
+        if (set_config(secs[sel].name, "*", "")) { msg(error_description); footer("any key"); wait_key(); }
+      }
+    } else continue;
+    load_secs();                      // the file may have changed
+  }
+}
+
 // ---- pages ----
 
-#define PAGES 3
+#define PAGES 4
 #define PAGE_CARD 0
 #define PAGE_CONFIG 1
-#define PAGE_WIFI 2              // last: left out on boards without WiFi
-static const char *const page_name[PAGES] = { "Card", "Config", "WiFi" };
+#define PAGE_OPTIONS 2
+#define PAGE_WIFI 3              // last: left out on boards without WiFi
+static const char *const page_name[PAGES] = { "Card", "Config", "Options", "WiFi" };
 static const char *const page_keys[PAGES] = {
   "Up/Dn page   R refresh   ESC menu",
+  "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR enter   ESC menu",
   "Up/Dn page   CR change network   ESC"
 };
@@ -606,6 +1039,7 @@ static const char *const page_keys[PAGES] = {
 static void draw_page(uint8_t p) {
   if (p == PAGE_CARD) page_card();
   else if (p == PAGE_CONFIG) page_config();
+  else if (p == PAGE_OPTIONS) page_options();
   else page_wifi();
   footer(page_keys[p]);
 }
@@ -642,6 +1076,7 @@ void main(void) {
     if (k == 0x11 && sel + 1 < count) { sel++; draw_list(count, sel); draw_page(sel); continue; }
     if (sel == PAGE_CARD && (k == 'R' || k == 'r')) draw_page(sel);
     if (sel == PAGE_CONFIG && (k == 0x0d || k == 0x0a)) { config_focus(); draw_page(sel); }
+    if (sel == PAGE_OPTIONS && (k == 0x0d || k == 0x0a)) { options_focus(); draw_page(sel); }
     if (sel == PAGE_WIFI && (k == 0x0d || k == 0x0a)) { wifi_change(); draw_page(sel); }
   }
 }
