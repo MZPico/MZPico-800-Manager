@@ -188,6 +188,7 @@ static void draw_frame(void) {
 
 #define RF_DIM 0x01              // list row in the label colour (a default)
 #define RF_PAN 0x02              // slider: left-right
+#define RF_EMPTY 0x02            // a W_FILE row: DEL empties it (a drive), the footer says so
 #define RF_SET 0x04              // the ini defines the key
 #define RF_LOCK 0x08             // not editable: the edit text says why
 #define RF_LIVE 0x10             // applies at once
@@ -347,7 +348,8 @@ static uint8_t form_browse(const char *page, const char *keys) {
     if (form_field(page, f_sel)) { msg(error_description); any_key(); return 0x1b; }
     row(DESC_Y - 1, "", CS(C_LINE1));
     row(DESC_Y, "", CS(C_LINE2));
-    footer(keys);
+    if (cur[C_WIDGET] == W_FILE && (cur[C_FLAGS] & RF_EMPTY)) footer("Up/Dn  CR pick  DEL empty   ESC");
+    else footer(keys);
     k = wait_key();
     if (k == 0x12 && f_sel) { f_sel--; msg(""); continue; }
     if (k == 0x11 && f_sel + 1 < rows_n) { f_sel++; msg(""); continue; }
