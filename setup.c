@@ -397,6 +397,216 @@ static void form_add(const char *page) {
   form_set(page, A_SET, name, v);
 }
 
+// ---- the file picker (FORM op 4; the firmware's setup_picker.hpp) ----
+// A W_FILE row's value is picked from sd:/ and flash:/. The card sorts and
+// filters (by what the row accepts, cur[C_AUX]) and sends one window of 14
+// entries; the window's first and last names are how the next one is asked
+// for, so a directory of any size costs the same here. The directory is
+// kept with its slash ("sd:/games/"; "" = the list of volumes, where the
+// row's special values like @menu also sit), so a value is pk_dir + name.
+
+#define OP_DIR 4
+#define PK_FIRST 0               // modes: the first window,
+#define PK_AFTER 1               // the entries after the named one,
+#define PK_BEFORE 2              // before it,
+#define PK_AT 3                  // from it on,
+#define PK_JUMP 4                // from the first name that begins with the text
+#define PK_UP 0                  // kinds: "..",
+#define PK_DIR 1
+#define PK_FILE 2
+#define PK_AUTO 3                // (asking: the card finds out)
+#define PH_DIRS 1                // header flags: a directory can be picked,
+#define PH_PREV 2                // there is more before the window,
+#define PH_NEXT 4                // and after it
+#define PK_WIN 14
+#define PK_NAME_W 21             // name columns of a row (then '/' or the size)
+
+typedef struct { uint8_t kind; char size[6]; char name[60]; } PKENT;   // 67 bytes, as sent
+static PKENT pk_ent[PK_WIN];
+static uint8_t pk_hdr[67];       // version, flags, count, cursor, hint[29], message[29]
+static char pk_dir[64];          // stays between visits: the next row starts where this one picked
+static char pk_name[64];
+static char pk_acc[2];
+static uint8_t pk_n, pk_flags, pk_sel;
+
+// One window: 0 = loaded, 1 = error (error_description), 2 = a jump found
+// nothing (the window stays)
+static uint8_t pk_load(uint8_t mode, uint8_t kind, const char *name) {
+  if (form_cmd(OP_DIR, mode | (kind << 4), pk_dir, pk_acc, name, "")) return 1;
+  if (!(form_st & UC_ST_STREAM)) { strcpy(error_description, "No answer"); return 1; }
+  uc_read(pk_hdr, sizeof(pk_hdr));
+  if (!pk_hdr[2]) return 2;
+  pk_n = 0;
+  while (form_more() && pk_n < PK_WIN) uc_read((uint8_t *)&pk_ent[pk_n++], sizeof(PKENT));
+  pk_flags = pk_hdr[1];
+  pk_sel = pk_hdr[3];
+  if (pk_sel >= pk_n) pk_sel = 0;
+  msg((char *)pk_hdr + 33);
+  return 0;
+}
+
+// A window, whatever happens: after an error (a directory that is gone, no
+// card) the first window of the directory, then the volumes
+static void pk_go(uint8_t mode, uint8_t kind, const char *name) {
+  if (pk_load(mode, kind, name) != 1) return;
+  if (pk_load(PK_FIRST, 0, "")) {
+    pk_dir[0] = 0;
+    pk_load(PK_FIRST, 0, "");
+  }
+  msg(error_description);
+}
+
+static void pk_draw(void) {
+  char line[PAGE_W + 1];
+  uint8_t i, n, a;
+  PKENT *e;
+  row(2, "", (char *)pk_hdr + 4);
+  if (pk_flags & PH_PREV) put_char_attr_xy(PAGE_X + PAGE_W - 2, 2, '<', ATTR_LABEL);
+  if (pk_flags & PH_NEXT) put_char_attr_xy(PAGE_X + PAGE_W - 1, 2, '>', ATTR_LABEL);
+  // the directory: its end when it is longer than the panel
+  n = strlen(pk_dir);
+  if (!n) row(3, "", "Volumes:");
+  else if (n > PAGE_W) row(3, "", pk_dir + n - PAGE_W);
+  else row(3, "", pk_dir);
+  for (i = 0; i < PK_WIN; i++) {
+    if (i >= pk_n) { list_row(L_Y + i, "", ATTR_BODY); continue; }
+    e = &pk_ent[i];
+    memset(line, ' ', PAGE_W); line[PAGE_W] = 0;
+    n = strlen(e->name);
+    if (n > PK_NAME_W) n = PK_NAME_W;
+    memcpy(line, e->name, n);
+    a = ATTR_BODY;
+    if (e->kind != PK_FILE) { line[n] = '/'; a = ATTR_LABEL; }
+    else if (e->size[0]) memcpy(line + PAGE_W - 5, e->size, 5);
+    if (i == pk_sel) a = ATTR_SEL;
+    list_row(L_Y + i, line, a);
+  }
+  // a name longer than its row, whole
+  e = &pk_ent[pk_sel];
+  n = 0;
+  if (pk_n) n = strlen(e->name);
+  if (n > PK_NAME_W) row(DESC_Y - 1, "", e->name); else row(DESC_Y - 1, "", "");
+  if (n > PAGE_W) row(DESC_Y, "", e->name + PAGE_W); else row(DESC_Y, "", "");
+}
+
+// Out of pk_dir: the cursor goes to the directory that was left
+static void pk_up(void) {
+  uint8_t n = strlen(pk_dir);
+  if (!n) return;
+  pk_dir[--n] = 0;                           // its slash
+  while (n && pk_dir[n - 1] != '/') n--;
+  strcpy(pk_name, pk_dir + n);
+  pk_dir[n] = 0;
+  pk_go(PK_AT, PK_DIR, pk_name);
+}
+
+// Into the directory under the cursor; one that does not open is left again
+static void pk_enter(PKENT *e) {
+  uint8_t n = strlen(pk_dir);
+  if (n + strlen(e->name) + 1 > 63) { msg("Too deep to use"); return; }
+  strcpy(pk_dir + n, e->name);
+  strcat(pk_dir, "/");
+  if (pk_load(PK_FIRST, 0, "") != 1) return;
+  pk_dir[n] = 0;
+  pk_go(PK_FIRST, 0, "");
+  msg(error_description);
+}
+
+// The picker for the W_FILE row in cur. v: the row's value, and the choice
+// when 1 is returned ("" = none); 0 = cancelled. Draws over rows 2-21 of
+// the page: the caller loads its page again.
+// Up/Down and Left/Right (a window) move, CR opens a directory or takes a
+// file, F1 takes the directory under the cursor (rows that accept one), F2
+// types a path (a file that does not exist yet), DEL = none, a letter or
+// digit jumps to the first name beginning with it, ESC cancels.
+static uint8_t pick_file(char *v) {
+  uint8_t k, r = 0;
+  char *p;
+  PKENT *e;
+  pk_acc[0] = '0' + cur[C_AUX];
+  pk_acc[1] = 0;
+  page_clear();
+  // start at the current value; a row without one starts where the last
+  // pick was
+  p = strrchr(v, '/');
+  if (p) {
+    strcpy(pk_name, p + 1);
+    strcpy(pk_dir, v);
+    pk_dir[(uint8_t)(p - v) + 1] = 0;
+    pk_go(PK_AT, PK_AUTO, pk_name);
+  } else if (v[0]) {
+    pk_dir[0] = 0;
+    pk_go(PK_AT, PK_AUTO, v);
+  } else pk_go(PK_FIRST, 0, "");
+  key_release();                             // the CR that opened the picker
+  for (;;) {
+    pk_draw();
+    if (pk_flags & PH_DIRS) footer("CR ok F1 folder F2 type DEL none ESC");
+    else footer("CR ok   F2 type   DEL none   ESC");
+    // inkey, not wait_key: a held cursor key repeats
+    while (!(k = inkey()));
+    e = &pk_ent[pk_sel];
+    if (k == 0x1b) break;
+    if (k == 0x12) {                         // up: at the top, the window before
+      if (pk_sel) pk_sel--;
+      else if (pk_flags & PH_PREV) pk_go(PK_BEFORE, e->kind, e->name);
+      continue;
+    }
+    if (k == 0x11) {
+      if (pk_sel + 1 < pk_n) pk_sel++;
+      else if (pk_flags & PH_NEXT) pk_go(PK_AFTER, e->kind, e->name);
+      continue;
+    }
+    if (k == 0x14) {                         // left: a window back
+      if (pk_flags & PH_PREV) pk_go(PK_BEFORE, pk_ent[0].kind, pk_ent[0].name);
+      pk_sel = 0;
+      continue;
+    }
+    if (k == 0x13) {
+      if (pk_flags & PH_NEXT) pk_go(PK_AFTER, pk_ent[pk_n - 1].kind, pk_ent[pk_n - 1].name);
+      else if (pk_n) pk_sel = pk_n - 1;
+      continue;
+    }
+    if (k == 0x0d || k == 0x0a) {
+      key_release();
+      if (!pk_n) continue;
+      if (e->kind == PK_UP) { pk_up(); continue; }
+      if (e->kind == PK_DIR) { pk_enter(e); continue; }
+      strcpy(v, pk_dir);
+      strcat(v, e->name);
+      r = 1;
+      break;
+    }
+    if (k == 1) {                            // F1: this directory is the value
+      if (!(pk_flags & PH_DIRS)) continue;
+      if (!pk_n || e->kind != PK_DIR || !pk_dir[0]) { msg("Put the cursor on a folder"); continue; }
+      strcpy(v, pk_dir);
+      strcat(v, e->name);
+      r = 1;
+      break;
+    }
+    if (k == 2) {                            // F2: typed, starting in this directory
+      if (pk_dir[0]) strcpy(v, pk_dir);
+      row(ASK_Y - 1, "Path:", "");
+      footer("CR ok   ESC cancel   SHIFT uppercase");
+      k = input_line(PAGE_X, ASK_Y, PAGE_W, v, 64);
+      ask_clear();
+      if (!k) continue;
+      r = 1;
+      break;
+    }
+    if (is_del(k)) { v[0] = 0; r = 1; break; }
+    if (k > 0x7a) continue;
+    if (k >= 'a' || (k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) {
+      pk_name[0] = k;
+      pk_name[1] = 0;
+      pk_go(PK_JUMP, 0, pk_name);
+    }
+  }
+  page_clear();
+  return r;
+}
+
 // CR on the row in cur
 static void form_edit(const char *page) {
   char v[64];
@@ -405,9 +615,17 @@ static void form_edit(const char *page) {
   if (w == W_ADD) { form_add(page); return; }
   if (w == W_TOGGLE || w == W_CHOICE) { form_set(page, A_NEXT, CS(C_KEY), ""); return; }
   if (w < W_NUMBER || w > W_FILE) return;
-  // W_FILE: the file picker (issue #27) goes here - it fills v from
-  // cur[C_AUX] (what the row accepts); until then a path is typed
   strcpy(v, CS(C_EDIT));
+  if (w == W_FILE) {
+    // picked, not typed. The picker drew over the page: form_set loads it
+    // again, and so does this when nothing was written
+    k = 1;
+    if (pick_file(v)) {
+      if (strcmp(v, CS(C_EDIT))) k = form_set(page, A_SET, CS(C_KEY), v);
+    }
+    if (k) form_load(page);
+    return;
+  }
   row(ASK_Y - 1, CS(C_KEY), "");
   footer("CR ok   ESC cancel   SHIFT uppercase");
   k = input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v));
