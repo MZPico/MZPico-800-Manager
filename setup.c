@@ -121,6 +121,13 @@ static void row(uint8_t y, const char *label, const char *value) {
   uint8_t ln = strlen(label);
   put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
   put_multi_attr_xy(PAGE_X, y, ATTR_BODY, PAGE_W);
+  // a label as wide as the panel or wider (a raw ini key can have 31
+  // characters): its first PAGE_W characters, and no value beside it
+  if (ln >= PAGE_W) {
+    strncpy(v, label, PAGE_W); v[PAGE_W] = 0;
+    put_str_attr_xy(PAGE_X, y, v, ATTR_LABEL);
+    return;
+  }
   put_str_attr_xy(PAGE_X, y, label, ATTR_LABEL);
   strncpy(v, value, PAGE_W - ln); v[PAGE_W - ln] = 0;
   put_str_xy(PAGE_X + ln, y, v);
