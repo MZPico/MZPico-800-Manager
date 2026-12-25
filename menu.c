@@ -232,6 +232,8 @@ void init_menu(void) {
       continue;
 
     size_t desc_len = sep - value;
+    if (desc_len > MAX_MENU_DESCRIPTION_LENGTH - 1)   // menu_desc holds 24: a longer ini text is cut
+      desc_len = MAX_MENU_DESCRIPTION_LENGTH - 1;
     char menu_desc[MAX_MENU_DESCRIPTION_LENGTH];
     strncpy(menu_desc, value, desc_len);
     menu_desc[desc_len] = '\0';
