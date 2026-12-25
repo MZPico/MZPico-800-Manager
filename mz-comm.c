@@ -399,6 +399,18 @@ uint8_t wifi_ip_text(char *out) {
 }
 
 // The configured SSID (empty when none or older firmware)
+#ifdef MZ_SETUP
+// ... and the flags byte that follows it (MZPico 0.8.0+, else 0): bit 0 =
+// a password is stored that this card cannot read (written by another one)
+uint8_t get_wifi_ssid(char *out) {
+  uint8_t b[5 + 33 + 1];
+
+  memset(b, 0, sizeof(b));
+  wifi_read(b, sizeof(b));
+  strcpy(out, (char *)b + 5);
+  return b[5 + strlen(out) + 1];
+}
+#else
 void get_wifi_ssid(char *out) {
   uint8_t b[5 + 33];
 
@@ -406,6 +418,7 @@ void get_wifi_ssid(char *out) {
   wifi_read(b, sizeof(b));
   strcpy(out, (char *)b + 5);
 }
+#endif
 
 #ifndef MZ_SETUP
 // Largest cloud file loadable right now (bytes); 0 = none or unknown

@@ -117,7 +117,11 @@ uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entr
 uint8_t get_wifi_status(void);
 uint8_t get_wifi_ip(uint8_t *ip);
 uint8_t wifi_ip_text(char *out);                    // "a.b.c.d" (16 bytes); nonzero = not connected
+#ifdef MZ_SETUP
+uint8_t get_wifi_ssid(char *out);                   // configured SSID (33 bytes); returns the WIFISTATUS flags
+#else
 void get_wifi_ssid(char *out);                      // configured SSID (33 bytes)
+#endif
 uint8_t get_fw_version(char *out, uint8_t n);
 uint32_t get_cloud_max(void);
 uint8_t read_file_head(const char *path, uint8_t *buf, uint8_t n); // first n bytes of a file

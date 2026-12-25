@@ -683,12 +683,21 @@ static const char *const wifi_state_text[] = {
 
 static void page_wifi(void) {
   char line[40];
-  uint8_t st;
+  uint8_t st, fl;
 
   page_clear();
-  get_wifi_ssid(line);
+  fl = get_wifi_ssid(line);
   row(3, "Network  ", line[0] ? line : "-");
   st = get_wifi_status();
+  // the stored password was scrambled by another card (the SD card or the
+  // ini came from it): this one cannot read it and did not try to connect
+  if (fl & 1) {
+    row(4, "State    ", "password needed");
+    row(7, "", "Stored password unreadable");
+    row(8, "", "(saved by another card?)");
+    row(9, "", "CR: network, enter it again");
+    return;
+  }
   row(4, "State    ", st <= WIFI_STATUS_ERROR ? wifi_state_text[st] : "-");
   if (wifi_ip_text(line)) strcpy(line, "-");
   row(5, "IP       ", line);
