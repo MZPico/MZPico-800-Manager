@@ -1579,7 +1579,7 @@ static void clock_focus(void) {
 #define K_OPTIONS 4              // the advanced every-key editor
 #define K_CLOCK 5                // date, time, zone
 #define K_FORM 6
-#define MAX_PAGES 10
+#define MAX_PAGES 12             // Deluxe W has 10; the card sends at most 16
 typedef struct { uint8_t kind; char name[9]; } PAGE;     // 10 bytes, as sent
 static PAGE pages[MAX_PAGES];
 static uint8_t pages_n;
