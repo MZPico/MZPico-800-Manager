@@ -647,6 +647,10 @@ static void form_edit(const char *page) {
       if (strcmp(v, CS(C_EDIT))) k = form_set(page, A_SET, CS(C_KEY), v);
     }
     if (k) form_load(page);
+    else if (res[R_NAME]) {                  // the card made a page for it (a new menu entry): open it
+      strcpy(CS(C_KEY), RS(R_NAME));
+      form_link(page);
+    }
     return;
   }
   row(ASK_Y - 1, CS(C_KEY), "");
@@ -667,6 +671,9 @@ static void form_run(const char *page) {
     if (k == 0x0d) { form_edit(page); continue; }
     if (cur[C_WIDGET] == W_ADD || !(cur[C_FLAGS] & RF_SET)) continue;
     if (cur[C_FLAGS] & RF_LOCK) { msg(CS(C_EDIT)); continue; }
+    // a link row that is in the file is a thing of its own (a menu entry):
+    // DEL removes it, after its question
+    if (cur[C_WIDGET] == W_LINK) { if (!ask(CS(C_EDIT))) continue; }
     form_set(page, A_DEFAULT, CS(C_KEY), "");
   }
 }
