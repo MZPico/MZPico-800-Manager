@@ -5,6 +5,9 @@
 // other sections means reading the ini file on the card and writing back
 // through SETCONFIG.
 //
+// The pages of settings are forms the card composes (FORM): this program
+// only draws their rows and edits them, so more settings cost no room here.
+//
 // Screen (explorer style): title bar, a page list on the left, the page on
 // the right, the page's keys in the footer. Cursor up/down picks a page,
 // the letters in the footer act on it, ESC goes back to the boot menu.
@@ -33,24 +36,6 @@ static char *dec(char *o, uint32_t v) {
   while (i) *o++ = b[--i];
   *o = 0;
   return o;
-}
-
-static char *hex2(char *o, uint8_t v) {
-  static const char h[] = "0123456789ABCDEF";
-  *o++ = h[v >> 4]; *o++ = h[v & 15]; *o = 0;
-  return o;
-}
-
-// "512 KB", "1.1 MB", "29.7 GB"
-static char *size_text(char *o, uint32_t kb) {
-  const char *unit = " KB";
-  uint32_t whole = kb, tenth = 0xFF;
-  if (kb >= 1024UL * 1024UL) { whole = kb / (1024UL * 1024UL); tenth = (kb % (1024UL * 1024UL)) * 10 / (1024UL * 1024UL); unit = " GB"; }
-  else if (kb >= 1024) { whole = kb / 1024; tenth = (kb % 1024) * 10 / 1024; unit = " MB"; }
-  o = dec(o, whole);
-  if (tenth != 0xFF) { *o++ = '.'; *o++ = '0' + (char)tenth; }
-  strcpy(o, unit);
-  return o + 3;
 }
 
 static uint32_t le32(const uint8_t *p) {
@@ -169,88 +154,285 @@ static void draw_frame(void) {
   put_char_attr_xy(39, 23, 0xfe, 0x15);
 }
 
-// ---- Card page ----
+// ---- forms: pages the card composes (FORM 0xB2; the record layouts are
+// in the firmware's setup_form.hpp) ----
+// A page is a list of rows. The card sends each row as the text to show,
+// with a widget and flags; everything else about the row under the cursor
+// (its ini section and key, the text an editor starts with, the two help
+// lines) comes with FIELD when the cursor gets there. A change goes back
+// with SET: the card checks it, writes mzpico.ini and answers with the
+// message to show and the row to select. Nothing about the ini keys is
+// known here, so a new page of settings costs no room in this program.
 
-static const char *sd_maker(uint8_t mid) {
-  switch (mid) {
-    case 0x01: return "Panasonic";
-    case 0x02: return "Toshiba";
-    case 0x03: return "SanDisk";
-    case 0x1B: return "Samsung";
-    case 0x1D: return "ADATA";
-    case 0x27: return "Phison";
-    case 0x28: return "Lexar";
-    case 0x31: return "Silicon Power";
-    case 0x41: return "Kingston";
-    case 0x74: return "Transcend";
-    case 0x76: return "Patriot";
-    case 0x82: return "Sony";
-    case 0x9C: return "Angelbird";
-    default:   return 0;
+#define cmdX_FORM 0xB2
+#define OP_PAGES 0
+#define OP_ROWS 1
+#define OP_FIELD 2
+#define OP_SET 3
+#define A_SET 0                  // SET: write the value ("" deletes the key)
+#define A_NEXT 1                 // a toggle flips, a choice steps
+#define A_DEFAULT 2              // the key goes: back to its default
+#define A_PROBE 3                // may this new key be added?
+
+#define W_INFO 0                 // text; num = how much of it is the label
+#define W_TOGGLE 1
+#define W_CHOICE 2
+#define W_NUMBER 3
+#define W_PORT 4
+#define W_TEXT 5
+#define W_FILE 6                 // a path: the file picker's row
+#define W_SLIDER 7               // num = the level, 0-100
+#define W_ACTION 8
+#define W_LINK 9                 // opens the page its key names
+#define W_ADD 10                 // "Add a ..."
+
+#define RF_DIM 0x01              // list row in the label colour (a default)
+#define RF_PAN 0x02              // slider: left-right
+#define RF_SET 0x04              // the ini defines the key
+#define RF_LOCK 0x08             // not editable: the edit text says why
+#define RF_LIVE 0x10             // applies at once
+#define RF_ADV 0x20              // advanced
+#define RF_PROT 0x40             // the menu needs it
+#define RF_RAW 0x80              // not in the catalog
+
+#define MAX_ROWS 30
+typedef struct { uint8_t widget; uint8_t flags; uint8_t y; uint8_t num; char text[29]; } FROW;   // 33 bytes, as sent
+static FROW rows[MAX_ROWS];
+static uint8_t rows_n;
+static uint8_t form_st;          // status byte 0 of the last FORM command
+static uint8_t form_list_page;   // the loaded page is a scrolling list (else rows sit at their y)
+
+// The FIELD record of the row under the cursor; INI records (the Clock
+// page) share the buffer
+static uint8_t cur[194];
+#define C_WIDGET 0
+#define C_FLAGS 1
+#define C_AUX 3
+#define C_SEC 8
+#define C_KEY 40
+#define C_EDIT 72
+#define C_LINE1 136
+#define C_LINE2 165
+#define CS(off) ((char *)cur + (off))
+
+// The SET result: code (0 done, 1 refused), row to select, msg[29], name[32]
+static uint8_t res[63];
+#define R_MSG 2
+#define R_NAME 31
+#define RS(off) ((char *)res + (off))
+
+#define L_Y 4                    // first list row
+#define L_ROWS 14                // rows 4..17
+#define DESC_Y 19
+#define MSG_Y 20
+#define ASK_Y 21
+
+static void msg(const char *t) { row(MSG_Y, "", t); }
+
+static void any_key(void) {
+  footer("any key");
+  wait_key();
+}
+
+static uint8_t ask(const char *q) {
+  uint8_t k;
+  row(ASK_Y, "", q);
+  footer("Y yes   any other key no");
+  k = wait_key();
+  row(ASK_Y, "", "");
+  return k == 'Y' || k == 'y';
+}
+
+static uint8_t is_del(uint8_t k) { return k == 0x60 || k == 0x10 || k == 0x7f || k == 0x08; }
+
+static uint8_t form_cmd(uint8_t op, uint8_t n, const char *page, const char *sec, const char *key, const char *val) {
+  uint8_t st[4];
+  uc_cmd(cmdX_FORM);
+  uc_wr(op);
+  uc_wr(n);
+  uc_wstr(page); uc_wstr(sec); uc_wstr(key); uc_wstr(val);
+  uc_status4(st);
+  form_st = st[0];
+  return check_error(st);
+}
+
+static uint8_t form_more(void) {
+  uint8_t st[4];
+  uc_status4(st);
+  form_st = st[0];
+  return st[0] & UC_ST_STREAM;
+}
+
+// The rows of a page; its title (if it has one) goes to row 3.
+// Nonzero: the card refused (error_description)
+static uint8_t form_load(const char *page) {
+  rows_n = 0;
+  form_list_page = 0;
+  if (form_cmd(OP_ROWS, 0, page, "", "", "")) return 1;
+  if (!(form_st & UC_ST_STREAM)) return 0;
+  uc_read(cur, sizeof(FROW));                 // the header: version, flags, count, title
+  form_list_page = cur[1] & 1;
+  if (cur[4]) row(3, "", CS(4));
+  while (form_more() && rows_n < MAX_ROWS) uc_read((uint8_t *)&rows[rows_n++], sizeof(FROW));
+  return 0;
+}
+
+static uint8_t form_field(const char *page, uint8_t i) {
+  if (form_cmd(OP_FIELD, i, page, "", "", "")) return 1;
+  uc_read(cur, sizeof(cur));
+  return 0;
+}
+
+static void list_row(uint8_t y, const char *text, uint8_t attr) {
+  char v[PAGE_W + 1];
+  strncpy(v, text, PAGE_W); v[PAGE_W] = 0;
+  put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
+  put_multi_attr_xy(PAGE_X, y, attr, PAGE_W);
+  put_str_xy(PAGE_X, y, v);
+}
+
+// A list page: the window of L_ROWS rows from top; sel = the row with the
+// cursor (0xFF: none). A default (not in the file) shows in the label color
+static void form_list(uint8_t sel, uint8_t top) {
+  uint8_t i, y, a;
+  for (y = 0; y < L_ROWS; y++) {
+    i = top + y;
+    if (i >= rows_n) { list_row(L_Y + y, "", ATTR_BODY); continue; }
+    a = ATTR_BODY;
+    if (rows[i].flags & RF_DIM) a = ATTR_LABEL;
+    if (i == sel) a = ATTR_SEL;
+    list_row(L_Y + y, rows[i].text, a);
   }
 }
 
-static void page_card(void) {
-  uint8_t b[64];
-  char line[40];
-  char *o;
-  const char *m;
-  uint8_t i, y = 3;
-  uint32_t up;
+static void snd_row(uint8_t i, uint8_t focus);
 
-  page_clear();
-  if (get_card_info(b)) { row(y, "", error_description); return; }
-
-  // the firmware version: the REV text's second word ("MZPico v0.7.0
-  // Deluxe W"; the board is the next line)
-  if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
-  o = strncmp(line, "MZPico ", 7) ? line : line + 7;
-  m = strchr(o, ' ');
-  if (m) *(char *)m = 0;
-  row(y++, "Firmware ", o);
-  strcpy(line, (b[1] & 1) ? "Deluxe" : "Frugal");
-  if (b[1] & 0x80) strcat(line, ", Pico W");
-  row(y++, "Board    ", line);
-  o = dec(line, b[2]); strcpy(o, " MB, "); o = dec(o + 5, b[53]); strcpy(o, " MHz");
-  row(y++, "Flash    ", line);
-  o = line;
-  for (i = 4; i < 12; i++) o = hex2(o, b[i]);
-  row(y++, "Pico ID  ", line);
-  up = le32(b + 12);
-  o = line;
-  if (up >= 3600) { o = dec(o, up / 3600); *o++ = 'h'; *o++ = ' '; }
-  o = dec(o, (up / 60) % 60); *o++ = 'm';
-  if (up < 3600) { *o++ = ' '; o = dec(o, up % 60); *o++ = 's'; }
-  *o = 0;
-  row(y++, "Uptime   ", line);
-  size_text(line, le32(b + 16) / 1024);
-  row(y++, "RAM free ", line);
-  row(y++, "Config   ", b[3] == 1 ? "sd:/mzpico.ini" : b[3] == 2 ? "flash:/mzpico.ini" : "none (defaults)");
-
-  y++;
-  size_text(line, le32(b + 20)); row(y++, "flash:/  ", line);
-  size_text(line, le32(b + 24)); row(y++, "  free   ", line);
-  y++;
-  if (!b[28]) { row(y++, "sd:/     ", "no card"); return; }
-  size_text(line, le32(b + 30)); row(y++, "sd:/     ", line);
-  size_text(line, le32(b + 34)); row(y++, "  free   ", line);
-  // card identity from its CID register (fakes copy famous IDs)
-  m = sd_maker(b[38]);
-  if (m) strcpy(line, m); else { strcpy(line, "maker "); hex2(line + 6, b[38]); }
-  strcat(line, " ");
-  o = line + strlen(line);
-  for (i = 41; i < 46; i++) if (b[i] >= 0x20 && b[i] < 0x7f) *o++ = (char)b[i];
-  *o = 0;
-  row(y++, "SD card  ", line);
-  strcpy(line, b[29] == 3 ? "SDHC/XC" : b[29] == 2 ? "SD v2" : b[29] == 1 ? "SD v1" : "unknown");
-  strcat(line, ", rev "); o = line + strlen(line);
-  o = dec(o, b[46] >> 4); *o++ = '.'; dec(o, b[46] & 15);
-  row(y++, "Type     ", line);
-  o = line;
-  for (i = 50; i >= 47; i--) o = hex2(o, b[i]);
-  if (b[51] || b[52]) { strcpy(o, "  "); o = dec(o + 2, 2000 + b[51]); *o++ = '/'; if (b[52] < 10) *o++ = '0'; dec(o, b[52]); }
-  row(y++, "Serial   ", line);
+// A page whose rows sit at their own screen rows
+static void form_fixed(void) {
+  uint8_t i;
+  FROW *r;
+  for (i = 0; i < rows_n; i++) {
+    r = &rows[i];
+    if (r->widget == W_SLIDER) { snd_row(i, 0); continue; }
+    row(r->y, "", r->text);
+    if (r->num) put_multi_attr_xy(PAGE_X, r->y, ATTR_LABEL, r->num);
+  }
 }
+
+// A whole page as the page list shows it (no cursor in it)
+static void form_page(const char *page) {
+  page_clear();
+  if (form_load(page)) { row(3, "", error_description); return; }
+  if (form_list_page) form_list(0xFF, 0); else form_fixed();
+}
+
+static uint8_t f_sel, f_top;     // the cursor and the window of the list being browsed
+
+static void form_goto(uint8_t i) {
+  f_sel = i;
+  if (f_sel < f_top) f_top = f_sel;
+  if (f_sel >= f_top + L_ROWS) f_top = f_sel - L_ROWS + 1;
+}
+
+// The cursor in a list page: Up/Down move it, the whole value and the
+// description of its row show below the list. Returns the key that asks
+// for something - ESC, CR (0x0d) or DEL (0x7f) - with cur = that row
+static uint8_t form_browse(const char *page, const char *keys) {
+  uint8_t k;
+  for (;;) {
+    if (!rows_n) return 0x1b;
+    if (f_sel >= rows_n) f_sel = rows_n - 1;
+    form_goto(f_sel);
+    form_list(f_sel, f_top);
+    if (form_field(page, f_sel)) { msg(error_description); any_key(); return 0x1b; }
+    row(DESC_Y - 1, "", CS(C_LINE1));
+    row(DESC_Y, "", CS(C_LINE2));
+    footer(keys);
+    k = wait_key();
+    if (k == 0x12 && f_sel) { f_sel--; msg(""); continue; }
+    if (k == 0x11 && f_sel + 1 < rows_n) { f_sel++; msg(""); continue; }
+    if (k == 0x1b) return k;
+    if (k == 0x0d || k == 0x0a) return 0x0d;
+    if (is_del(k)) return 0x7f;
+  }
+}
+
+// SET for the row `key` of cur's section; shows the card's message, loads
+// the rows again and follows the row. Nonzero: nothing was written
+static uint8_t form_set(const char *page, uint8_t act, const char *key, const char *val) {
+  if (form_cmd(OP_SET, act, page, CS(C_SEC), key, val)) { msg(error_description); return 1; }
+  uc_read(res, sizeof(res));
+  msg(RS(R_MSG));
+  if (res[0]) return 1;
+  if (form_load(page)) { msg(error_description); return 1; }
+  if (res[1] != 0xFF) form_goto(res[1]);
+  return 0;
+}
+
+static void ask_clear(void) {
+  row(ASK_Y - 1, "", "");
+  row(ASK_Y, "", "");
+}
+
+// A raw key; one that already exists (catalog or file, any case) is not
+// added twice: the cursor goes to it
+static void form_add(const char *page) {
+  char name[32];
+  char v[64];
+  name[0] = 0; v[0] = 0;
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  row(ASK_Y - 1, "Key name:", "");
+  if (!input_line(PAGE_X, ASK_Y, PAGE_W, name, sizeof(name)) || !name[0] || strchr(name, '=')) { ask_clear(); return; }
+  if (form_cmd(OP_SET, A_PROBE, page, CS(C_SEC), name, "")) { ask_clear(); msg(error_description); return; }
+  uc_read(res, sizeof(res));
+  if (res[0]) {
+    ask_clear();
+    msg(RS(R_MSG));
+    if (res[1] != 0xFF) form_goto(res[1]);
+    return;
+  }
+  row(ASK_Y - 1, "Value:", "");
+  if (!input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v)) || !v[0]) { ask_clear(); return; }
+  ask_clear();
+  form_set(page, A_SET, name, v);
+}
+
+// CR on the row in cur
+static void form_edit(const char *page) {
+  char v[64];
+  uint8_t w = cur[C_WIDGET], k;
+  if (cur[C_FLAGS] & RF_LOCK) { msg(CS(C_EDIT)); return; }
+  if (w == W_ADD) { form_add(page); return; }
+  if (w == W_TOGGLE || w == W_CHOICE) { form_set(page, A_NEXT, CS(C_KEY), ""); return; }
+  if (w < W_NUMBER || w > W_FILE) return;
+  // W_FILE: the file picker (issue #27) goes here - it fills v from
+  // cur[C_AUX] (what the row accepts); until then a path is typed
+  strcpy(v, CS(C_EDIT));
+  row(ASK_Y - 1, CS(C_KEY), "");
+  footer("CR ok   ESC cancel   SHIFT uppercase");
+  k = input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v));
+  ask_clear();
+  if (!k || !strcmp(v, CS(C_EDIT))) return;   // unchanged (an unset key stays unset)
+  form_set(page, A_SET, CS(C_KEY), v);
+}
+
+// The cursor in a list page of settings: CR edits the row, DEL takes the
+// key out of the file (its default applies), ESC leaves
+static void form_run(const char *page) {
+  uint8_t k;
+  for (;;) {
+    k = form_browse(page, "Up/Dn  CR edit  DEL default  ESC");
+    if (k == 0x1b) return;
+    if (k == 0x0d) { form_edit(page); continue; }
+    if (cur[C_WIDGET] == W_ADD || !(cur[C_FLAGS] & RF_SET)) continue;
+    if (cur[C_FLAGS] & RF_LOCK) { msg(CS(C_EDIT)); continue; }
+    form_set(page, A_DEFAULT, CS(C_KEY), "");
+  }
+}
+
+// ---- Card page: what the card is and holds (rows from the card) ----
+
+static void page_card(void) { form_page("card"); }
 
 // ---- WiFi page ----
 
@@ -591,632 +773,83 @@ static void config_focus(void) {
 }
 
 // ---- Options page: every mzpico.ini setting ----
-// The firmware knows which keys each section type has (INI 0x9F mode 1,
-// its catalog) and parses the loaded ini (modes 2/3); changes go through
-// SETCONFIG, which rewrites that one line of the file. Nothing takes
-// effect before the card restarts (Config page).
+// The card lists the sections of the loaded ini (form "ini"), the keys of
+// one section - its catalog's and the file's - (form "=<section>") and the
+// section types that can be added (form "types"). Changes are written to
+// the file at once; nothing takes effect before the card restarts (Config
+// page).
 
-#define cmdX_INI 0x9F
-#define INI_REC 112
-#define T_STRING 0
-#define T_BOOL 1
-#define T_INT 2
-#define T_CHOICE 3
-#define T_PATH 4
-#define T_PORT 5
-
-// The uniqueness check for a new section name (fdc2...) covers only the
-// sections loaded here: an ini with more than MAX_SECS could still collide
-#define MAX_SECS 24
-typedef struct { char name[32]; char type[12]; uint8_t flags; } SEC_ENTRY;   // flags: 1 known, 2 usable, 4 disabled
-static SEC_ENTRY secs[MAX_SECS];
-static uint8_t secs_n;
-
-#define MAX_TYPES 12
-typedef struct { char name[12]; uint8_t device; char desc[29]; } TYPE_ENTRY;
-static TYPE_ENTRY types[MAX_TYPES];
-static uint8_t types_n;
-
-#define MAX_KEYS 28
-typedef struct {
-  char key[32];           // raw keys: up to 31 characters, never shortened when written
-  uint8_t type;
-  int32_t min, max;
-  char dflt[16];
-  char choices[24];
-  char desc[29];
-  char value[64];
-  uint8_t set;            // the ini defines it
-  uint8_t cut;            // the key or value did not fit the record: not editable here
-} KEY_ENTRY;
-static KEY_ENTRY keys[MAX_KEYS];
-static uint8_t keys_n;
-static uint8_t rec[INI_REC];
-
-static char lc(char c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
-static uint8_t same(const char *a, const char *b) {
-  while (*a && lc(*a) == lc(*b)) { a++; b++; }
-  return !*a && !*b;
-}
-static void cpy(char *d, const uint8_t *s, uint8_t n) {   // n-byte field, d holds n + 1
-  memcpy(d, s, n); d[n] = 0;
-}
-
-// Starts an INI stream: 0 = ok and the first record (if any) waits
-static uint8_t ini_open(uint8_t mode, const char *arg, uint8_t *st) {
-  uc_cmd(cmdX_INI);
-  uc_wr(mode);
-  uc_wstr(arg);
-  uc_status4(st);
-  if (check_error(st) == 1) { strcpy(error_description, "Needs firmware 0.7.0+"); return 1; }
-  return (st[0] & UC_ST_ERROR) ? 1 : 0;
-}
-
-static uint8_t load_secs(void) {
-  uint8_t st[4];
-  secs_n = 0;
-  if (ini_open(2, "", st)) return 1;
-  while ((st[0] & UC_ST_STREAM) && secs_n < MAX_SECS) {
-    uc_read(rec, INI_REC);
-    cpy(secs[secs_n].name, rec, 31);
-    cpy(secs[secs_n].type, rec + 32, 11);
-    secs[secs_n].flags = rec[44];
-    secs_n++;
-    uc_status4(st);
-  }
-  return 0;
-}
-
-static uint8_t load_types(void) {
-  uint8_t st[4];
-  types_n = 0;
-  if (ini_open(0, "", st)) return 1;
-  while ((st[0] & UC_ST_STREAM) && types_n < MAX_TYPES) {
-    uc_read(rec, INI_REC);
-    cpy(types[types_n].name, rec, 11);
-    types[types_n].device = rec[13];
-    cpy(types[types_n].desc, rec + 14, 28);
-    types_n++;
-    uc_status4(st);
-  }
-  return 0;
-}
-
-// The catalog keys of the section's type, then the values in the file;
-// keys the catalog does not know are added raw
-static uint8_t load_keys(const char *sec, const char *type) {
-  uint8_t st[4], i;
-  KEY_ENTRY *k;
-  keys_n = 0;
-  if (ini_open(1, type, st)) return 1;
-  while ((st[0] & UC_ST_STREAM) && keys_n < MAX_KEYS) {
-    uc_read(rec, INI_REC);
-    k = &keys[keys_n++];
-    cpy(k->key, rec, 19);
-    k->type = rec[20];
-    k->min = (int32_t)le32(rec + 21);
-    k->max = (int32_t)le32(rec + 25);
-    cpy(k->dflt, rec + 29, 15);
-    cpy(k->choices, rec + 45, 23);
-    cpy(k->desc, rec + 69, 28);
-    k->value[0] = 0;
-    k->set = 0;
-    k->cut = 0;
-    uc_status4(st);
-  }
-  if (ini_open(3, sec, st)) return 1;
-  while (st[0] & UC_ST_STREAM) {
-    uc_read(rec, INI_REC);
-    rec[31] = 0;
-    for (i = 0; i < keys_n; i++) if (same(keys[i].key, (char *)rec)) break;
-    if (i == keys_n) {
-      if (keys_n == MAX_KEYS) { uc_status4(st); continue; }
-      k = &keys[keys_n++];
-      cpy(k->key, rec, 31);
-      k->type = T_STRING;
-      k->min = k->max = 0;
-      k->dflt[0] = 0; k->choices[0] = 0;
-      strcpy(k->desc, "Not in the catalog");
-    }
-    // byte 111: the firmware cut the key or value to fit; values over
-    // 63 characters do not fit the editor either
-    keys[i].cut = 0;                   // plain ifs: no comparison used as a value
-    if (rec[111]) keys[i].cut = 1;
-    if (strlen((char *)rec + 32) > 63) keys[i].cut = 1;
-    rec[32 + 63] = 0;
-    cpy(keys[i].value, rec + 32, 63);
-    keys[i].set = 1;
-    uc_status4(st);
-  }
-  return 0;
-}
-
-// ---- one scrolling list for both levels ----
-#define L_Y 4                    // first list row
-#define L_ROWS 14                // rows 4..17
-#define DESC_Y 19
-#define MSG_Y 20
-#define ASK_Y 21
-
-static void msg(const char *t) { row(MSG_Y, "", t); }
-
-static uint8_t ask(const char *q) {
-  uint8_t k;
-  row(ASK_Y, "", q);
-  footer("Y yes   any other key no");
-  k = wait_key();
-  row(ASK_Y, "", "");
-  return k == 'Y' || k == 'y';
-}
-
-static uint8_t is_del(uint8_t k) { return k == 0x60 || k == 0x10 || k == 0x7f || k == 0x08; }
-
-// Moves sel with Up/Down and keeps it inside the window starting at *top
-static uint8_t list_key(uint8_t k, uint8_t *sel, uint8_t *top, uint8_t n) {
-  if (k == 0x12 && *sel) (*sel)--;
-  else if (k == 0x11 && *sel + 1 < n) (*sel)++;
-  else return 0;
-  if (*sel < *top) *top = *sel;
-  if (*sel >= *top + L_ROWS) *top = *sel - L_ROWS + 1;
-  return 1;
-}
-
-static void list_row(uint8_t y, const char *text, uint8_t attr) {
-  char v[PAGE_W + 1];
-  strncpy(v, text, PAGE_W); v[PAGE_W] = 0;
-  put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
-  put_multi_attr_xy(PAGE_X, y, attr, PAGE_W);
-  put_str_xy(PAGE_X, y, v);
-}
-
-// "name" padded to w (cut to w - 1: a gap always separates it), then t
-static void two_col(char *o, const char *a, uint8_t w, const char *t) {
-  uint8_t i = 0;
-  while (*a && i + 1 < w) o[i++] = *a++;
-  while (i < w) o[i++] = ' ';
-  strncpy(o + w, t, PAGE_W - w);
-  o[PAGE_W] = 0;
-}
-
-static const char *type_desc(const char *type) {
-  uint8_t i;
-  for (i = 0; i < types_n; i++) if (same(types[i].name, type)) return types[i].desc;
-  return 0;
-}
-
-// ---- level 2: the keys of one section ----
-
-static const char *shown_value(KEY_ENTRY *k) {
-  if (k->set) return k->value;
-  return k->dflt[0] ? k->dflt : "-";
-}
-
-static void draw_keys(uint8_t sel, uint8_t top) {
-  char line[PAGE_W + 1];
-  uint8_t i, n = keys_n + 1, y;
-  for (y = 0; y < L_ROWS; y++) {
-    i = top + y;
-    if (i >= n) { list_row(L_Y + y, "", ATTR_BODY); continue; }
-    if (i == keys_n) strcpy(line, " Add a key...");
-    else two_col(line, keys[i].key, 19, shown_value(&keys[i]));   // learn_freeze_after = 18
-    // a default (not in the file) shows in the label color
-    list_row(L_Y + y, line, i == sel ? ATTR_SEL : (i < keys_n && !keys[i].set ? ATTR_LABEL : ATTR_BODY));
-  }
-  // the whole value of the selected key (the column cuts it), then what it is
-  if (sel < keys_n) { strcpy(line, "= "); strncat(line, shown_value(&keys[sel]), PAGE_W - 2); }
-  else line[0] = 0;
-  row(DESC_Y - 1, "", line);
-  row(DESC_Y, "", sel < keys_n ? keys[sel].desc : "A key the catalog lacks");
-}
-
-// A number as the firmware reads it (strtoul/strtol base 0): "0x" hex,
-// a leading 0 octal, else decimal; no sign, at most 32 bits
-static uint8_t parse_num(const char *s, uint32_t *out) {
-  uint32_t v = 0, d;
-  uint8_t base = 10, any = 0;
-  char c;
-  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-  else if (s[0] == '0' && s[1]) { base = 8; s++; }
-  while ((c = *s++)) {
-    c = lc(c);
-    if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
-    else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
-    else return 0;
-    if (d >= base) return 0;
-    if (v > (0xFFFFFFFFUL - d) / base) return 0;   // beyond 32 bits
-    v = v * base + d;
-    any = 1;
-  }
-  *out = v;
-  return any;
-}
-
-// iniparser_getboolean: only the first character counts; 2 = neither
-static uint8_t bool_of(const char *v) {
-  char c = v[0];
-  if (c == 'y' || c == 'Y' || c == '1' || c == 't' || c == 'T') return 1;
-  if (c == 'n' || c == 'N' || c == '0' || c == 'f' || c == 'F') return 0;
-  return 2;
-}
-
-// What the firmware makes of a bool key: its value, else the default
-static uint8_t bool_now(KEY_ENTRY *k) {
-  uint8_t b = k->set ? bool_of(k->value) : 2;
-  if (b == 2) b = bool_of(k->dflt);
-  return b == 1;
-}
-
-// Next choice after cur in "a|b|c" (wraps)
-static void next_choice(char *out, const char *choices, const char *cur) {
-  const char *p = choices, *first = choices, *e;
-  uint8_t take = 0, n, i;
-  for (;;) {
-    e = strchr(p, '|');
-    n = e ? (uint8_t)(e - p) : (uint8_t)strlen(p);
-    if (take) { memcpy(out, p, n); out[n] = 0; return; }
-    if (strlen(cur) == n) {            // case-insensitive, as the firmware reads choices
-      i = 0;
-      while (i < n && lc(p[i]) == lc(cur[i])) i++;
-      if (i == n) take = 1;
-    }
-    if (!e) break;
-    p = e + 1;
-  }
-  e = strchr(first, '|');
-  n = e ? (uint8_t)(e - first) : (uint8_t)strlen(first);
-  memcpy(out, first, n); out[n] = 0;
-}
-
-// Writes key = value ("" deletes it); updates the entry and says so.
-// Returns nonzero when the card refused it.
-static uint8_t save_key(const char *sec, KEY_ENTRY *k, const char *value) {
-  if (set_config(sec, k->key, value)) { msg(error_description); return 1; }
-  strncpy(k->value, value, 63); k->value[63] = 0;
-  k->set = value[0] != 0;
-  msg("Saved: restart on Config");
-  return 0;
-}
-
-// [pico_mgr] serves the menu itself and [sramdisk] boots @menu: neither
-// may go or be switched off from here
-static uint8_t menu_section(const char *type) {
-  return same(type, "pico_mgr") || same(type, "sramdisk");
-}
-
-static void edit_key(const char *sec, const char *type, KEY_ENTRY *k) {
-  char v[64];
-  char pre[64];
-  char t[PAGE_W + 1];
-  char *o;
-  uint32_t n;
-  uint8_t b;
-  const char *cur = shown_value(k);
-  if (k->cut) { msg("Too long: edit it on a PC"); return; }
-  if (k->type == T_BOOL) {
-    b = !bool_now(k);
-    if (!b && same(k->key, "enabled") && menu_section(type)) { msg("Needed for the menu"); return; }
-    // back to the default: the key goes (the default is what is left)
-    if (k->dflt[0] && bool_of(k->dflt) == b) save_key(sec, k, "");
-    else save_key(sec, k, b ? "true" : "false");
-    return;
-  }
-  if (k->type == T_CHOICE) {
-    next_choice(v, k->choices, k->set ? k->value : k->dflt);
-    save_key(sec, k, same(v, "auto") ? "" : v);   // auto = the key omitted
-    return;
-  }
-  strcpy(pre, k->set ? k->value : (cur[0] == '-' && !cur[1] ? "" : cur));
-  strcpy(v, pre);
-  row(ASK_Y - 1, k->key, "");
-  footer("CR ok   ESC cancel   SHIFT uppercase");
-  if (!input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v))) { row(ASK_Y, "", ""); row(ASK_Y - 1, "", ""); return; }
-  row(ASK_Y, "", ""); row(ASK_Y - 1, "", "");
-  if (!strcmp(v, pre)) return;         // unchanged (an unset key stays unset)
-  if ((k->type == T_INT || k->type == T_PORT) && v[0]) {
-    if (!parse_num(v, &n) || n > 0x7FFFFFFFUL || (int32_t)n < k->min || (int32_t)n > k->max) {
-      strcpy(t, "Range ");
-      if (k->type == T_PORT) {
-        o = t + 6; *o++ = '0'; *o++ = 'x'; o = hex2(o, (uint8_t)k->min);
-        *o++ = '-'; *o++ = '0'; *o++ = 'x'; hex2(o, (uint8_t)k->max);
-      } else { o = dec(t + 6, (uint32_t)k->min); *o++ = '-'; dec(o, (uint32_t)k->max); }
-      msg(t);
-      return;
-    }
-  }
-  save_key(sec, k, v);
-}
-
-// A raw key; one that already exists (catalog or file, any case) is not
-// added twice: its row is returned to jump to. 0xFF = nothing to select.
-static uint8_t add_key(const char *sec) {
-  char name[32];
-  char v[64];
-  KEY_ENTRY *k;
-  uint8_t i;
-  if (keys_n == MAX_KEYS) { msg("No room for more keys"); return 0xFF; }
-  name[0] = 0; v[0] = 0;
-  footer("CR ok   ESC cancel   SHIFT uppercase");
-  row(ASK_Y - 1, "Key name:", "");
-  if (!input_line(PAGE_X, ASK_Y, PAGE_W, name, sizeof(name)) || !name[0] || strchr(name, '=')) { row(ASK_Y - 1, "", ""); row(ASK_Y, "", ""); return 0xFF; }
-  for (i = 0; i < keys_n; i++)
-    if (same(keys[i].key, name)) { row(ASK_Y - 1, "", ""); row(ASK_Y, "", ""); msg("Already here: edit it"); return i; }
-  row(ASK_Y - 1, "Value:", "");
-  if (!input_line(PAGE_X, ASK_Y, PAGE_W, v, sizeof(v)) || !v[0]) { row(ASK_Y - 1, "", ""); row(ASK_Y, "", ""); return 0xFF; }
-  row(ASK_Y - 1, "", ""); row(ASK_Y, "", "");
-  k = &keys[keys_n];
-  strcpy(k->key, name);
-  k->type = T_STRING; k->min = k->max = 0; k->dflt[0] = 0; k->choices[0] = 0;
-  strcpy(k->desc, "Not in the catalog");
-  k->set = 0; k->cut = 0;
-  if (save_key(sec, k, v)) return 0xFF;   // not written
-  return keys_n++;
-}
-
-// focus: a key to start on (or 0), note: a first message (or 0)
-static void section_edit(const char *sec, const char *type, const char *focus, const char *note) {
-  char t[PAGE_W + 1];
-  uint8_t k, sel = 0, top = 0;
-  KEY_ENTRY *e;
+// The keys of one section. focus: the row to start on, note: a first
+// message ("" = none)
+static void section_edit(const char *sec, uint8_t focus, const char *note) {
+  char page[34];
+  page[0] = '=';
+  strncpy(page + 1, sec, 31); page[32] = 0;
   page_clear();
-  strcpy(t, "["); strncat(t, sec, 24); strcat(t, "]");
-  row(3, "", t);
-  if (load_keys(sec, type)) { msg(error_description); footer("any key"); wait_key(); return; }
-  if (focus)
-    for (k = 0; k < keys_n; k++) if (same(keys[k].key, focus)) { sel = k; break; }
-  if (sel >= L_ROWS) top = sel - L_ROWS + 1;
-  if (note) msg(note);
-  for (;;) {
-    draw_keys(sel, top);
-    footer("Up/Dn  CR edit  DEL default  ESC");
-    k = wait_key();
-    if (k == 0x1b) return;
-    if (list_key(k, &sel, &top, keys_n + 1)) { msg(""); continue; }
-    if (k == 0x0d || k == 0x0a) {
-      if (sel == keys_n) {
-        k = add_key(sec);
-        if (k != 0xFF) { sel = k; if (sel < top) top = sel; if (sel >= top + L_ROWS) top = sel - L_ROWS + 1; }
-      } else edit_key(sec, type, &keys[sel]);
-    } else if (is_del(k) && sel < keys_n && keys[sel].set) {
-      e = &keys[sel];
-      if (e->cut) { msg("Too long: edit it on a PC"); continue; }
-      // (deleting enabled=false switches a menu section back on: fine)
-      if (save_key(sec, e, "")) continue;
-      if (!e->dflt[0] && !e->choices[0] && !strcmp(e->desc, "Not in the catalog")) {
-        // a raw key is gone from the list once deleted
-        for (k = sel; k + 1 < keys_n; k++) keys[k] = keys[k + 1];
-        keys_n--;
-      }
-    }
-  }
+  if (form_load(page)) { msg(error_description); any_key(); return; }
+  f_top = 0;
+  form_goto(focus);
+  if (note[0]) msg(note);
+  form_run(page);
 }
 
-// ---- level 1: the sections ----
-
-static void draw_secs(uint8_t sel, uint8_t top) {
-  char line[PAGE_W + 1];
-  const char *d;
-  uint8_t i, n = secs_n + 1, y;
-  for (y = 0; y < L_ROWS; y++) {
-    i = top + y;
-    if (i >= n) { list_row(L_Y + y, "", ATTR_BODY); continue; }
-    if (i == secs_n) strcpy(line, " Add a section...");
-    else {
-      d = (secs[i].flags & 4) ? "(switched off)" : !(secs[i].flags & 1) ? "(unknown type)"
-        : !(secs[i].flags & 2) ? "(other board)" : type_desc(secs[i].type);
-      two_col(line, secs[i].name, 10, d ? d : "");
-    }
-    list_row(L_Y + y, line, i == sel ? ATTR_SEL : ATTR_BODY);
-  }
-  row(DESC_Y, "", sel < secs_n ? "CR: its settings" : "A device or [cloud]");
-}
-
-// A new section of a type: the type name, or type2, type3... for a second
-// device of the same type; [cloud]/[menu] exist at most once
+// A new section of a type: the card names it (the type, or type2, type3...
+// for a second device of the same type; [cloud]/[menu] exist at most once)
 static void add_section(void) {
-  char name[16];
-  uint8_t sel = 0, top = 0, k, i, n;
-  if (load_types()) { msg(error_description); footer("any key"); wait_key(); return; }
+  uint8_t k;
+  if (form_load("types")) { msg(error_description); any_key(); return; }
+  f_sel = 0; f_top = 0;
   for (;;) {
-    for (k = 0; k < L_ROWS; k++) {
-      char line[PAGE_W + 1];
-      i = top + k;
-      if (i < types_n) {
-        two_col(line, types[i].name, 10, types[i].desc);
-        list_row(L_Y + k, line, i == sel ? ATTR_SEL : ATTR_BODY);
-      } else list_row(L_Y + k, "", ATTR_BODY);
-    }
-    row(DESC_Y, "", "Pick the type to add");
-    footer("Up/Dn select   CR add   ESC back");
-    k = wait_key();
+    k = form_browse("types", "Up/Dn select   CR add   ESC back");
     if (k == 0x1b) return;
-    if (list_key(k, &sel, &top, types_n)) continue;
-    if (k == 0x0d || k == 0x0a) break;
+    if (k == 0x0d) break;
   }
-  strcpy(name, types[sel].name);
-  for (n = 2; ; n++) {
-    for (i = 0; i < secs_n; i++) if (same(secs[i].name, name)) break;
-    if (i == secs_n) break;
-    if (!types[sel].device) { msg("It is already there"); footer("any key"); wait_key(); return; }
-    strcpy(name, types[sel].name);
-    dec(name + strlen(name), n);
-  }
-  if (types[sel].device) {
-    if (set_config(name, "enabled", "true")) { msg(error_description); footer("any key"); wait_key(); return; }
-  }
+  if (form_cmd(OP_SET, A_SET, "types", "", CS(C_KEY), "")) { msg(error_description); any_key(); return; }
+  uc_read(res, sizeof(res));
+  if (res[0]) { msg(RS(R_MSG)); any_key(); return; }
   // a second device of a type (fdc2...) collides with the first on its
-  // default ports: open it on base_port. A [cloud]/[menu] appears once
-  // one of its keys is set.
-  if (n > 2) section_edit(name, types[sel].name, "base_port", "Give it its own base_port");
-  else section_edit(name, types[sel].name, 0, 0);
+  // default ports: the card opens it on base_port, with a note
+  section_edit(RS(R_NAME), res[1], RS(R_MSG));
 }
 
-static void page_options(void) {
-  uint8_t i;
-  page_clear();
-  if (load_secs() || load_types()) { row(3, "", error_description); return; }
-  row(3, "", "Sections of mzpico.ini:");
-  for (i = 0; i < secs_n && i < L_ROWS; i++) {
-    char line[PAGE_W + 1];
-    two_col(line, secs[i].name, 10, (secs[i].flags & 4) ? "(off)" : "");
-    list_row(L_Y + i, line, ATTR_BODY);
-  }
-}
+static void page_options(void) { form_page("ini0"); }
 
 // CR on the Options page: Up/Down picks a section, CR opens its settings
 // (or adds one), DEL removes a section, ESC back to the page list
 static void options_focus(void) {
   uint8_t k, sel = 0, top = 0;
-  if (load_secs() || load_types()) return;
   for (;;) {
     page_clear();
-    row(3, "", "Sections of mzpico.ini:");
-    if (sel > secs_n) sel = secs_n;
-    if (top > sel) top = sel;
-    draw_secs(sel, top);
-    footer("Up/Dn  CR open  DEL remove  ESC");
+    if (form_load("ini")) return;
+    f_sel = sel; f_top = top;
     for (;;) {
-      k = wait_key();
-      if (k == 0x1b) return;
-      if (list_key(k, &sel, &top, secs_n + 1)) { draw_secs(sel, top); continue; }
-      break;
+      k = form_browse("ini", "Up/Dn  CR open  DEL remove  ESC");
+      if (k != 0x7f) break;
+      if (cur[C_WIDGET] != W_ADD) break;
     }
-    if (k == 0x0d || k == 0x0a) {
-      if (sel == secs_n) add_section();
-      else section_edit(secs[sel].name, secs[sel].type, 0, 0);
-    } else if (is_del(k) && sel < secs_n) {
-      if (menu_section(secs[sel].type)) { msg("Needed for the menu"); footer("any key"); wait_key(); }
-      else if (ask("Remove the section? Y/N")) {
-        if (set_config(secs[sel].name, "*", "")) { msg(error_description); footer("any key"); wait_key(); }
-      }
-    } else continue;
-    load_secs();                      // the file may have changed
+    sel = f_sel; top = f_top;
+    if (k == 0x1b) return;
+    if (k == 0x0d) {
+      if (cur[C_WIDGET] == W_ADD) add_section();
+      else section_edit(CS(C_KEY), 0, "");
+    } else if (cur[C_FLAGS] & RF_PROT) {
+      // [pico_mgr] serves the menu itself and [sramdisk] boots @menu
+      msg("Needed for the menu"); any_key();
+    } else if (ask("Remove the section? Y/N")) {
+      if (set_config(CS(C_KEY), "*", "")) { msg(error_description); any_key(); }
+    }
   }
 }
 
 // ---- Sound page (Deluxe): PSG and beeper volume and stereo pan ----
+// The sliders are rows of the form "sound" (the psg/ctc sections of the
+// ini that this board runs); moving one plays at once (AUDIOSET), leaving
+// it saves the level into mzpico.ini.
 
 #define cmdX_AUDIOSET 0xB0
-#define MAX_SND 12
-#define SND_Y 4                  // first slider row
 #define SND_BAR 13               // slider cells
 #define SND_BX (PAGE_X + 9)      // first bar cell (L at SND_BX - 1, R after the bar)
 #define SND_VX (SND_BX + SND_BAR + 2)   // the value field, 3 columns
-
-typedef struct {
-  char sec[32];                  // ini section (psg, ctc, ...): the whole name INI mode 2 sends
-  char key[12];                  // ini key
-  char label[8];
-  uint8_t ctrl;                  // AUDIOSET control: 0 volume, 1.. pans
-  uint8_t pan;                   // pan slider (L..R) instead of a volume bar
-  uint8_t chan;                  // test sound: 0-2 tone, 3 noise, 4 beeper
-  uint8_t val, saved;
-  uint8_t y;                     // screen row (a blank line between devices)
-  uint8_t port;                  // the section's PSG port, for the test sound
-} SND_ROW;
-static SND_ROW snd[MAX_SND];
-static uint8_t snd_n, snd_y, snd_port;
-
-static const char *const psg_keys[5] = { "volume", "tone0_pan", "tone1_pan", "tone2_pan", "noise_pan" };
-static const char *const psg_labels[5] = { "Volume", "Tone 1", "Tone 2", "Tone 3", "Noise" };
-
-// A level as the firmware reads it (iniparser_getint = strtol base 0:
-// blanks, a sign, 0x hex, a leading 0 octal), clamped to 0..100. 8-bit
-// with saturation: a value past 100 sticks at 101 before it could wrap
-// ("300" must not become 44). Character codes and constant multipliers
-// only - 'a' literals and a uint16 shift-or-multiply chain trip the z88dk
-// optimiser ("cannot parse variable: a").
-static uint8_t to_u8(const char *s) {
-  uint8_t v = 0;
-  uint8_t base = 10, neg = 0, d;
-  while (*s == 0x20 || *s == 0x09) s++;
-  if (*s == 0x2d) { neg = 1; s++; }                          // '-'
-  else if (*s == 0x2b) s++;                                  // '+'
-  if (*s == 0x30) {                                          // '0': octal, or 0x hex
-    base = 8;
-    if (s[1] == 0x78 || s[1] == 0x58) { base = 16; s += 2; }
-  }
-  for (;;) {
-    d = 0xFF;
-    if (*s >= 0x30 && *s <= 0x39) d = *s - 0x30;               // 0-9
-    else if (*s >= 0x61 && *s <= 0x66) d = *s - 0x61 + 10;     // a-f
-    else if (*s >= 0x41 && *s <= 0x46) d = *s - 0x41 + 10;     // A-F
-    if (d >= base) break;
-    if (v <= 100) {
-      if (base == 16) { if (v > 6) v = 101; else v = (v << 4) + d; }
-      else if (base == 8) { if (v > 12) v = 101; else v = (v << 3) + d; }
-      else { if (v > 10) v = 101; else v = v * 10 + d; }
-    }
-    s++;
-  }
-  if (neg) return 0;
-  if (v > 100) v = 100;
-  return v;
-}
-
-// The value the card uses for key: the file's, else the catalog default
-static uint8_t key_level(const char *key) {
-  uint8_t i;
-  for (i = 0; i < keys_n; i++)
-    if (same(keys[i].key, key)) return to_u8(keys[i].set ? keys[i].value : keys[i].dflt);
-  return 50;
-}
-
-static void snd_add(const char *sec, const char *key, const char *label, uint8_t ctrl, uint8_t pan, uint8_t chan) {
-  SND_ROW *r;
-  if (snd_n >= MAX_SND || snd_y >= MSG_Y) return;       // never over the message row
-  r = &snd[snd_n++];
-  strncpy(r->sec, sec, 31); r->sec[31] = 0;
-  strcpy(r->key, key);
-  strcpy(r->label, label);
-  r->ctrl = ctrl; r->pan = pan; r->chan = chan;
-  r->y = snd_y++;
-  r->port = snd_port;
-  r->val = r->saved = key_level(key);
-}
-
-// The section's base_port (the PSG's port: its first and only one), read
-// like the firmware reads it (parse_num); the default 0xF2 otherwise
-static uint8_t base_port_of(void) {
-  uint8_t i;
-  uint32_t v;
-  for (i = 0; i < keys_n; i++)
-    if (keys[i].set && same(keys[i].key, "base_port")) {
-      if (!parse_num(keys[i].value, &v)) return 0xF2;
-      if (v > 255) return 0xF2;
-      return (uint8_t)v;
-    }
-  return 0xF2;
-}
-
-// The psg/ctc sections of the ini that this board runs (usable, enabled).
-// 1 = a listing failed (error_description); 0 with snd_n == 0 = none
-static uint8_t load_sound(void) {
-  uint8_t i, j, pan, chan;
-  snd_n = 0;
-  snd_y = SND_Y;
-  if (load_secs()) return 1;
-  for (i = 0; i < secs_n; i++) {
-    if ((secs[i].flags & 6) != 2) continue;          // other board or enabled=false
-    if (same(secs[i].type, "psg")) {
-      if (load_keys(secs[i].name, "psg")) return 1;
-      if (snd_n) snd_y++;                            // gap after the previous device
-      snd_port = base_port_of();
-      for (j = 0; j < 5; j++) {
-        // plain ifs: sccz80 miscompiles a comparison used as a value
-        pan = 0; chan = 0;
-        if (j) { pan = 1; chan = j - 1; }
-        snd_add(secs[i].name, psg_keys[j], psg_labels[j], j, pan, chan);
-      }
-    } else if (same(secs[i].type, "ctc")) {
-      if (load_keys(secs[i].name, "ctc")) return 1;
-      if (snd_n) snd_y++;
-      snd_port = 0xF2;
-      snd_add(secs[i].name, "volume", "Beeper", 0, 0, 4);
-      snd_add(secs[i].name, "pan", "Bp pan", 1, 1, 4);
-    }
-  }
-  return 0;
-}
 
 // v in a fixed 3-column field, right-aligned ("  5", " 50", "100").
 // Built with ifs: sccz80 miscompiles a comparison used as a number
@@ -1234,15 +867,16 @@ static void val3(char *o, uint8_t v) {
 // a centre mark, the bar filled (cyan) from the centre to the knob, L/R
 // at the ends. The knob is white, yellow while the row has the cursor.
 static void snd_row(uint8_t i, uint8_t focus) {
-  SND_ROW *r = &snd[i];
+  FROW *r = &rows[i];
   uint8_t y = r->y;
-  uint8_t pos = (uint8_t)(((uint16_t)r->val * (SND_BAR - 1) + 50) / 100), c, a, lo, hi;
+  uint8_t pos = (uint8_t)(((uint16_t)r->num * (SND_BAR - 1) + 50) / 100), c, a, lo, hi;
+  uint8_t pan = r->flags & RF_PAN;
   char ch;
   char num[4];
   put_multi_char_xy(PAGE_X, y, ' ', PAGE_W);
   put_multi_attr_xy(PAGE_X, y, ATTR_BODY, PAGE_W);
-  put_str_attr_xy(PAGE_X, y, r->label, focus ? ATTR_SEL : ATTR_LABEL);
-  if (r->pan) {
+  put_str_attr_xy(PAGE_X, y, r->text, focus ? ATTR_SEL : ATTR_LABEL);
+  if (pan) {
     put_char_attr_xy(SND_BX - 1, y, 'L', ATTR_LABEL);
     put_char_attr_xy(SND_BX + SND_BAR, y, 'R', ATTR_LABEL);
   }
@@ -1256,7 +890,7 @@ static void snd_row(uint8_t i, uint8_t focus) {
     if (c == pos) {
       a = 0x07;                                             // knob: white,
       if (focus) a = 0x06;                                  // yellow with the cursor
-    } else if (!r->pan) {
+    } else if (!pan) {
       if (c < pos) a = 0x74;                                // volume: green fill
     } else {
       if (c > lo) { if (c < hi) a = 0x75; }                 // pan: cyan between centre and knob
@@ -1264,41 +898,34 @@ static void snd_row(uint8_t i, uint8_t focus) {
     }
     put_char_attr_xy(SND_BX + c, y, ch, a);
   }
-  val3(num, r->val);
+  val3(num, r->num);
   put_str_xy(SND_VX, y, num);            // the same field on every redraw
 }
 
-static void page_sound(void) {
-  uint8_t i;
-  page_clear();
-  if (load_sound()) { row(3, "", error_description); return; }
-  if (!snd_n) {
-    row(3, "", "No sound device in the ini");
-    row(4, "", "(add psg or ctc on Options)");
-    return;
-  }
-  row(3, "", "Changes are heard at once");
-  for (i = 0; i < snd_n; i++) snd_row(i, 0);
-}
+static void page_sound(void) { form_page("sound"); }
 
-static uint8_t audio_set(SND_ROW *r) {
+// The row with the cursor: cur holds its section, key, AUDIOSET control
+// (C_AUX), test channel (0-2 tone, 3 noise, 4 beeper) and PSG port
+static uint8_t snd_saved;        // its level as mzpico.ini has it
+
+static uint8_t audio_set(uint8_t v) {
   uint8_t st[4];
   uc_cmd(cmdX_AUDIOSET);
-  uc_wstr(r->sec);
-  uc_wr(r->ctrl);
-  uc_wr(r->val);
+  uc_wstr(CS(C_SEC));
+  uc_wr(cur[C_AUX]);
+  uc_wr(v);
   uc_status4(st);
   return check_error(st);
 }
 
 // The level into mzpico.ini - once per row visit, not per key repeat.
 // 1 = not saved (the error is on MSG_Y, the level still pending)
-static uint8_t snd_save(SND_ROW *r) {
+static uint8_t snd_save(FROW *r) {
   char num[4];
-  if (r->val == r->saved) return 0;
-  dec(num, r->val);                    // 0-100: fits num[4]
-  if (set_config(r->sec, r->key, num)) { row(MSG_Y, "", error_description); return 1; }
-  r->saved = r->val;
+  if (r->num == snd_saved) return 0;
+  dec(num, r->num);                    // 0-100: fits num[4]
+  if (set_config(CS(C_SEC), CS(C_KEY), num)) { row(MSG_Y, "", error_description); return 1; }
+  snd_saved = r->num;
   row(MSG_Y, "", "Saved");
   return 0;
 }
@@ -1320,9 +947,9 @@ static void psg_out(uint8_t port, uint8_t v) __naked {
 
 // ~0.4 s of the selected channel (the MZ-800 PSG and the card hear the
 // same port writes), then muted again; the beeper rows use the monitor beep
-static void snd_test(SND_ROW *r) {
+static void snd_test(void) {
   uint16_t i;
-  uint8_t ch = r->chan, p = r->port;
+  uint8_t ch = cur[C_AUX + 1], p = cur[C_AUX + 2];
   if (ch == 4) { beep(); return; }
   if (ch == 3) { psg_out(p, 0xe4); psg_out(p, 0xf0); }                 // white noise, full
   else {
@@ -1338,44 +965,72 @@ static void snd_test(SND_ROW *r) {
 // CR on the Sound page: Up/Down picks a slider, Left/Right moves it by 5
 // (SHIFT: by 1) and the card plays it at once; leaving the row saves it
 static void sound_focus(void) {
-  uint8_t k, sel = 0, step, old;
-  SND_ROW *r;
-  if (!snd_n) return;
+  uint8_t k, sel, step, old, at = 0xFF;
+  FROW *r;
+  // the sliders are the last rows of the page
+  sel = 0;
+  while (sel < rows_n && rows[sel].widget != W_SLIDER) sel++;
+  if (sel >= rows_n) return;
   key_release();                       // the CR that entered the page
   for (;;) {
-    r = &snd[sel];
+    r = &rows[sel];
+    if (sel != at) {
+      if (form_field("sound", sel)) { row(MSG_Y, "", error_description); return; }
+      snd_saved = r->num;
+      at = sel;
+    }
     snd_row(sel, 1);
     footer("Lt/Rt move SHIFT fine T test ESC");
     // inkey, not wait_key: a held key repeats like in BASIC
     while (!(k = inkey()));
     if (k == 0x14 || k == 0x13) {
-      old = r->val;
+      old = r->num;
       step = 5;
       if (key_shift) step = 1;
       if (k == 0x14) {
-        if (r->val > step) r->val = r->val - step; else r->val = 0;
+        if (r->num > step) r->num = r->num - step; else r->num = 0;
       } else {
-        if (r->val + step < 100) r->val = r->val + step; else r->val = 100;
+        if (r->num + step < 100) r->num = r->num + step; else r->num = 100;
       }
       // a level the card did not take is neither shown nor saved
-      if (audio_set(r)) { r->val = old; row(MSG_Y, "", error_description); }
+      if (audio_set(r->num)) { r->num = old; row(MSG_Y, "", error_description); }
       continue;
     }
-    if (k == 'T' || k == 't') { snd_test(r); continue; }
+    if (k == 'T' || k == 't') { snd_test(); continue; }
     // only leaving the row saves it: ESC/CR leave the page, Up/Down the row
     if (k == 0x1b || k == 0x0d || k == 0x0a) {
       if (snd_save(r)) continue;          // not saved: stay, the error stays visible
       snd_row(sel, 0);
       return;
     }
-    if (k == 0x12 && sel) {
+    if (k == 0x12 && sel && rows[sel - 1].widget == W_SLIDER) {
       if (snd_save(r)) continue;
       snd_row(sel, 0); sel--;
-    } else if (k == 0x11 && sel + 1 < snd_n) {
+    } else if (k == 0x11 && sel + 1 < rows_n) {
       if (snd_save(r)) continue;
       snd_row(sel, 0); sel++;
     }
   }
+}
+
+// ---- INI 0x9F: the keys of one section as the file has them (mode 3) ----
+
+#define cmdX_INI 0x9F
+#define INI_REC 112
+#define rec cur                  // INI records share the FIELD buffer
+
+static void cpy(char *d, const uint8_t *s, uint8_t n) {   // n-byte field, d holds n + 1
+  memcpy(d, s, n); d[n] = 0;
+}
+
+// Starts an INI stream: 0 = ok and the first record (if any) waits
+static uint8_t ini_open(uint8_t mode, const char *arg, uint8_t *st) {
+  uc_cmd(cmdX_INI);
+  uc_wr(mode);
+  uc_wstr(arg);
+  uc_status4(st);
+  if (check_error(st)) return 1;
+  return 0;
 }
 
 // ---- Clock page: the date and time (the Unicard RTC commands, as the
@@ -1666,34 +1321,32 @@ static void clock_focus(void) {
 
 // ---- pages ----
 
-// Page ids; the list shown is built at start from what this board has
-#define PAGE_CARD 0
-#define PAGE_WIFI 1              // Pico W boards
-#define PAGE_SOUND 2             // Deluxe boards
-#define PAGE_CONFIG 3            // holds "Restart the card"
-#define PAGE_OPTIONS 4           // last: the advanced every-key editor
-#define PAGE_CLOCK 5             // date, time, zone (every board)
-#define PAGE_IDS 6
-static const char *const page_name[PAGE_IDS] = { "Card", "WiFi", "Sound", "Config", "Options", "Clock" };
-static const char *const page_keys[PAGE_IDS] = {
-  "Up/Dn page   R refresh   ESC menu",
-  "Up/Dn page   CR change network   ESC",
-  "Up/Dn page   CR enter   ESC menu",
-  "Up/Dn page   CR enter   ESC menu",
-  "Up/Dn page   CR enter   ESC menu",
-  "Up/Dn page   CR enter   ESC menu"
-};
-static uint8_t pages[PAGE_IDS];
+// The card says which pages this board has (FORM PAGES). The kind picks
+// the code here; K_FORM is a page this program knows only as a form: a
+// list of settings, edited by form_run
+#define K_CARD 0
+#define K_WIFI 1                 // Pico W boards
+#define K_SOUND 2                // Deluxe boards
+#define K_CONFIG 3               // holds "Restart the card"
+#define K_OPTIONS 4              // the advanced every-key editor
+#define K_CLOCK 5                // date, time, zone
+#define K_FORM 6
+#define MAX_PAGES 10
+typedef struct { uint8_t kind; char name[9]; } PAGE;     // 10 bytes, as sent
+static PAGE pages[MAX_PAGES];
 static uint8_t pages_n;
 
-static void draw_page(uint8_t id) {
-  if (id == PAGE_CARD) page_card();
-  else if (id == PAGE_WIFI) page_wifi();
-  else if (id == PAGE_SOUND) page_sound();
-  else if (id == PAGE_CONFIG) page_config();
-  else if (id == PAGE_CLOCK) page_clock();
-  else page_options();
-  footer(page_keys[id]);
+static void draw_page(uint8_t i) {
+  uint8_t id = pages[i].kind;
+  const char *keys = "Up/Dn page   CR enter   ESC menu";
+  if (id == K_CARD) { page_card(); keys = "Up/Dn page   R refresh   ESC menu"; }
+  else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn page   CR change network   ESC"; }
+  else if (id == K_SOUND) page_sound();
+  else if (id == K_CONFIG) page_config();
+  else if (id == K_CLOCK) page_clock();
+  else if (id == K_OPTIONS) page_options();
+  else form_page(pages[i].name);
+  footer(keys);
 }
 
 static void draw_list(uint8_t sel) {
@@ -1701,21 +1354,23 @@ static void draw_list(uint8_t sel) {
   for (i = 0; i < pages_n; i++) {
     put_multi_char_xy(LIST_X, 3 + i, ' ', LIST_W);
     put_multi_attr_xy(LIST_X, 3 + i, i == sel ? ATTR_SEL : ATTR_BODY, LIST_W);
-    put_str_xy(LIST_X + 1, 3 + i, page_name[pages[i]]);
+    put_str_xy(LIST_X + 1, 3 + i, pages[i].name);
   }
 }
 
-// WiFi: unless WIFISTATUS says NOT_SUPPORTED (a failed read, 0xFF, is not
-// proof - the page then shows "-"). Sound: a Deluxe board (CARDINFO)
 static void build_pages(void) {
-  uint8_t b[64];
   pages_n = 0;
-  pages[pages_n++] = PAGE_CARD;
-  if (get_wifi_status() != WIFI_STATUS_NOT_SUPPORTED) pages[pages_n++] = PAGE_WIFI;
-  if (!get_card_info(b) && (b[1] & 1)) pages[pages_n++] = PAGE_SOUND;
-  pages[pages_n++] = PAGE_CLOCK;
-  pages[pages_n++] = PAGE_CONFIG;
-  pages[pages_n++] = PAGE_OPTIONS;
+  if (!form_cmd(OP_PAGES, 0, "", "", "", "")) {
+    while ((form_st & UC_ST_STREAM) && pages_n < MAX_PAGES) {
+      uc_read((uint8_t *)&pages[pages_n++], sizeof(PAGE));
+      form_more();
+    }
+  }
+  if (!pages_n) {                      // no answer: the Card page says why
+    pages[0].kind = K_CARD;
+    strcpy(pages[0].name, "Card");
+    pages_n = 1;
+  }
 }
 
 void main(void) {
@@ -1723,13 +1378,13 @@ void main(void) {
 
   machine_mode_700();
   console_init();
-  // the frame first: CARDINFO (in build_pages) may take seconds on its
-  // first f_getfree of a large card, the old screen must not linger
+  // the frame first: the card's first f_getfree of a large SD card (the
+  // Card page) may take seconds, the old screen must not linger
   draw_frame();
   row(3, "", "Reading the card...");
   build_pages();
   draw_list(sel);
-  draw_page(pages[sel]);
+  draw_page(sel);
   for (;;) {
     k = wait_key();
     if (k == 0x1b) {                   // back to the boot menu
@@ -1737,16 +1392,17 @@ void main(void) {
       beep();                          // as the explorer's F5
       read_and_execute();
     }
-    if (k == 0x12 && sel) { sel--; draw_list(sel); draw_page(pages[sel]); continue; }
-    if (k == 0x11 && sel + 1 < pages_n) { sel++; draw_list(sel); draw_page(pages[sel]); continue; }
-    id = pages[sel];
-    if (id == PAGE_CARD) { if (k == 'R' || k == 'r') draw_page(id); continue; }
+    if (k == 0x12 && sel) { sel--; draw_list(sel); draw_page(sel); continue; }
+    if (k == 0x11 && sel + 1 < pages_n) { sel++; draw_list(sel); draw_page(sel); continue; }
+    id = pages[sel].kind;
+    if (id == K_CARD) { if (k == 'R' || k == 'r') draw_page(sel); continue; }
     if (k != 0x0d && k != 0x0a) continue;
-    if (id == PAGE_WIFI) wifi_change();
-    else if (id == PAGE_SOUND) sound_focus();
-    else if (id == PAGE_CONFIG) config_focus();
-    else if (id == PAGE_CLOCK) clock_focus();
-    else options_focus();
-    draw_page(id);
+    if (id == K_WIFI) wifi_change();
+    else if (id == K_SOUND) sound_focus();
+    else if (id == K_CONFIG) config_focus();
+    else if (id == K_CLOCK) clock_focus();
+    else if (id == K_OPTIONS) options_focus();
+    else if (form_list_page) { f_sel = 0; f_top = 0; form_run(pages[sel].name); }
+    draw_page(sel);
   }
 }
