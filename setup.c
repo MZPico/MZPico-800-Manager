@@ -397,11 +397,34 @@ static void form_add(const char *page) {
   form_set(page, A_SET, name, v);
 }
 
+static void form_run(const char *page);
+
+// A list page of settings on its own: the cursor in it until ESC
+static void form_open(const char *page) {
+  page_clear();
+  if (form_load(page)) { msg(error_description); any_key(); return; }
+  f_sel = 0; f_top = 0;
+  form_run(page);
+}
+
+// CR on a link row: the page its key names, then back to this one where
+// the cursor was (the rows are read again: the other page may change them)
+static void form_link(const char *page) {
+  char sub[32];
+  uint8_t sel = f_sel, top = f_top;
+  strcpy(sub, CS(C_KEY));
+  form_open(sub);
+  page_clear();
+  form_load(page);
+  f_sel = sel; f_top = top;
+}
+
 // CR on the row in cur
 static void form_edit(const char *page) {
   char v[64];
   uint8_t w = cur[C_WIDGET], k;
   if (cur[C_FLAGS] & RF_LOCK) { msg(CS(C_EDIT)); return; }
+  if (w == W_LINK) { form_link(page); return; }
   if (w == W_ADD) { form_add(page); return; }
   if (w == W_TOGGLE || w == W_CHOICE) { form_set(page, A_NEXT, CS(C_KEY), ""); return; }
   if (w < W_NUMBER || w > W_FILE) return;
@@ -1340,7 +1363,7 @@ static void draw_page(uint8_t i) {
   uint8_t id = pages[i].kind;
   const char *keys = "Up/Dn page   CR enter   ESC menu";
   if (id == K_CARD) { page_card(); keys = "Up/Dn page   R refresh   ESC menu"; }
-  else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn page   CR change network   ESC"; }
+  else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn  CR network  A advanced  ESC"; }
   else if (id == K_SOUND) page_sound();
   else if (id == K_CONFIG) page_config();
   else if (id == K_CLOCK) page_clock();
@@ -1396,6 +1419,8 @@ void main(void) {
     if (k == 0x11 && sel + 1 < pages_n) { sel++; draw_list(sel); draw_page(sel); continue; }
     id = pages[sel].kind;
     if (id == K_CARD) { if (k == 'R' || k == 'r') draw_page(sel); continue; }
+    // the WiFi page's advanced settings (the NET relay): a form of the card
+    if (id == K_WIFI && (k == 'A' || k == 'a')) { form_open("net"); draw_page(sel); continue; }
     if (k != 0x0d && k != 0x0a) continue;
     if (id == K_WIFI) wifi_change();
     else if (id == K_SOUND) sound_focus();
