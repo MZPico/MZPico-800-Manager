@@ -156,6 +156,8 @@ static const char *fatfs_text(uint8_t code) {
     case 13: return "No filesystem";
     case 16: return "File locked";
     case 17: return "Out of memory";
+    case 20: return "flash:/ is full";     // the firmware's own (ff_full.hpp)
+    case 21: return "sd:/ is full";
     default: return "FS error";
   }
 }
