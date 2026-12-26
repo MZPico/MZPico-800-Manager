@@ -596,18 +596,13 @@ void show_info(void) {
   DIR_ENTRY *e = dir_items ? &entries[file_selected] : 0;
 
   uint8_t on_cloud = e && !e->isDir && !strncmp(path, "cloud:", 6);
-  // WiFi boards add a line with the card's IP (REST API at :8080)
+  // WiFi boards add a line about cloud:/
   uint8_t wifi = wifi_status != WIFI_STATUS_NOT_SUPPORTED && wifi_status != 0xFF;
-  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 18 : 16);
-  // the firmware version (REV text without its "MZPico " prefix)
-  if (get_fw_version(line, sizeof(line))) strcpy(line, "-");
-  info_line(wifi ? 17 : 15, "Firmware: ", strncmp(line, "MZPico ", 7) ? line : line + 7);
+  overlay_open(" File info ", on_cloud ? " S save to card  ESC " : " ESC ", 8, wifi ? 16 : 15);
   if (wifi) {
-    if (wifi_ip_text(line)) strcpy(line, "not connected");
-    info_line(15, "IP: ", line);
     // the largest cloud MZF that fits the Pico's free RAM right now
     u32toa(get_cloud_max(), line); strcat(line, " bytes");
-    info_line(16, "Cloud max: ", line);
+    info_line(15, "Cloud max: ", line);
   }
 
   info_line(9, "Name: ", e ? e->filename : "-");
@@ -703,7 +698,9 @@ void show_mounts(void) {
   }
   for (;;) {
     const char *l = mb;
-    overlay_open(" Mounts ", mountable ? (is_mzq ? " Q mount  B boot  ESC " : " 1-4 mount  B boot  ESC ") : " ESC ", 8, 15);
+    overlay_open(" Mounts ", mountable ? (is_mzq ? " Q mount  B boot  ESC " : " 1-4 mount  B boot  ESC ") : " ESC ", 8, 17);
+    info_line(15, "Mounted here: ", "until RESET");
+    info_line(16, "To keep it: ", "Setup, Drives");
     n = get_mounts(mb, sizeof(mb));
     for (i = 0; i < n && i < 5; i++) {
       strcpy(line, "  "); line[0] = l[0]; line[1] = ':';
@@ -867,7 +864,8 @@ void add_to_menu(void) {
   strcpy(keyname, "key_"); keyname[4] = (k >= 'A' && k <= 'Z') ? k + 32 : k; keyname[5] = 0;
   strcpy(value, desc); strcat(value, "|"); strcat(value, full);
   if (set_config("menu", keyname, value)) { show_error(error_description); return; }
-  strcpy(value, "Added to menu as "); value[17] = k; value[18] = 0;
+  strcpy(value, "Added as "); value[9] = k; value[10] = 0;
+  strcat(value, ". Edit it in Setup");
   show_error(value);
 }
 

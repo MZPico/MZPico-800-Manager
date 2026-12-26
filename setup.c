@@ -76,7 +76,6 @@ static uint8_t get_card_info(uint8_t *b) {
 #define K_CARD 0
 #define K_WIFI 1                 // Pico W boards
 #define K_SOUND 2                // Deluxe boards
-#define K_CONFIG 3               // the configuration files
 #define K_CLOCK 5                // date, time, zone
 #define K_FORM 6
 #define K_EXIT 7                 // save, restart, leave
@@ -89,6 +88,8 @@ static uint8_t pages_n;
 // of the page list: 0-7, 8-15
 static uint8_t un_lo, un_hi;
 static uint8_t unsaved;          // any at all
+static uint8_t loaded;           // whole settings were loaded: once saved they need a restart
+static uint8_t restart_due;      // ... and they were saved
 
 // The column before the names in the page list
 static void stars(void) {
@@ -129,6 +130,7 @@ static void mark(uint8_t lo, uint8_t hi) {
   un_lo = lo;
   un_hi = hi;
   unsaved = lo | hi;
+  if (!unsaved) loaded = 0;
   title();
   stars();
 }
@@ -437,7 +439,8 @@ static void form_goto(uint8_t i) {
 
 // The cursor in a list page: Up/Down move it, the whole value and the
 // description of its row show below the list. Returns the key that asks
-// for something - ESC, CR (0x0d) or DEL (0x7f) - with cur = that row
+// for something - ESC, CR (0x0d) or DEL (0x7f) - with cur = that row.
+// keys: the footer, 0 = what the row can do
 static uint8_t form_browse(const char *page, const char *keys) {
   uint8_t k;
   for (;;) {
@@ -449,7 +452,9 @@ static uint8_t form_browse(const char *page, const char *keys) {
     row(DESC_Y - 1, "", CS(C_LINE1));
     row(DESC_Y, "", CS(C_LINE2));
     if (cur[C_WIDGET] == W_FILE && (cur[C_FLAGS] & RF_EMPTY)) footer("Up/Dn  CR pick  DEL empty   ESC");
-    else footer(keys);
+    else if (keys) footer(keys);
+    else if (cur[C_WIDGET] == W_ACTION) footer("Up/Dn select   CR do it   ESC back");
+    else footer("Up/Dn  CR edit  DEL default  ESC");
     k = wait_key();
     if (k == 0x12 && f_sel) { f_sel--; msg(""); continue; }
     if (k == 0x11 && f_sel + 1 < rows_n) { f_sel++; msg(""); continue; }
@@ -719,6 +724,7 @@ static uint8_t pick_file(char *v) {
 
 static void form_run(const char *page);
 static void all_settings(void);
+static void config_check(const char *page);
 
 // A list page of settings on its own: the cursor in it until ESC. "ini" is
 // the every-key editor, whose rows are whole sections
@@ -749,6 +755,13 @@ static void form_edit(const char *page) {
   if (cur[C_FLAGS] & RF_LOCK) { msg(CS(C_EDIT)); return; }
   if (w == W_LINK) { form_link(page); return; }
   if (w == W_ADD) { form_add(page); return; }
+  if (w == W_ACTION) {
+    if (!strcmp(CS(C_KEY), "check")) { config_check(page); return; }
+    // whole settings into the unsaved changes; its question, if there is one
+    if (CS(C_EDIT)[0]) { if (!ask(CS(C_EDIT))) return; }
+    if (!form_set(page, A_SET, CS(C_KEY), "")) loaded = unsaved;
+    return;
+  }
   if (w == W_TOGGLE || w == W_CHOICE) { form_set(page, A_NEXT, CS(C_KEY), ""); return; }
   if (w < W_NUMBER || w > W_FILE) return;
   strcpy(v, CS(C_EDIT));
@@ -779,7 +792,7 @@ static void form_edit(const char *page) {
 static void form_run(const char *page) {
   uint8_t k;
   for (;;) {
-    k = form_browse(page, "Up/Dn  CR edit  DEL default  ESC");
+    k = form_browse(page, 0);
     if (k == 0x1b) return;
     if (k == 0x0d) { form_edit(page); continue; }
     if (cur[C_WIDGET] == W_ADD || !(cur[C_FLAGS] & RF_SET)) continue;
@@ -925,63 +938,22 @@ static void wifi_change(void) {
   any_key();
 }
 
-// ---- Config page: which mzpico.ini, copies, defaults, check. Exit page: save,
-// discard, restart, leave ----
+// ---- Exit page: save, discard, restart, leave ----
 
 #define cmdX_RESTART    0x91
-#define cmdX_INIDEFAULT 0x94
 
-static uint8_t cfg_used;     // CARDINFO 3: 0 none, 1 sd:/, 2 flash:/
-static uint8_t cfg_files;    // CARDINFO 54: bit0 sd ini, bit1 flash ini, bit2 sd bak, bit3 flash bak
-static uint8_t sd_present;   // CARDINFO 28
-
-static uint8_t config_state(void) {
-  uint8_t b[64];
-  if (get_card_info(b)) return 1;
-  cfg_used = b[3];
-  sd_present = b[28];
-  cfg_files = b[0] >= 2 ? b[54] : 0;
-  return 0;
-}
-
-// volume 1 = sd:, 2 = flash:
-static void cfg_path(char *o, uint8_t v, const char *file) {
-  strcpy(o, v == 1 ? "sd:/" : "flash:/");
-  strcat(o, file);
-}
-
-static uint8_t other_vol(void) { return cfg_used == 1 ? 2 : 1; }
-static uint8_t can_copy(void) { return cfg_used && (other_vol() == 2 || sd_present); }
-static uint8_t has_backup(void) { return cfg_used && (cfg_files & (cfg_used == 1 ? 4 : 8)); }
-
-static const char *files_text(uint8_t ini, uint8_t bak) {
-  if (ini && bak) return "mzpico.ini + .bak";
-  if (ini) return "mzpico.ini";
-  if (bak) return "mzpico.bak only";
-  return "-";
-}
-
-// Actions of the Config and the Exit page, in screen order (only the
-// possible ones)
-#define ACT_COPY 0
-#define ACT_RESTORE 1
-#define ACT_DEFAULTS 2
-#define ACT_RESTART 3
-#define ACT_CHECK 4
-#define ACT_SAVE 5               // these four while something is unsaved
-#define ACT_SAVE_RS 6
-#define ACT_DISCARD 7
-#define ACT_SAVE_EX 8
-#define ACT_EXIT 9
+// Its actions, in screen order (only the possible ones)
+#define ACT_RESTART 0
+#define ACT_SAVE 1               // these four while something is unsaved
+#define ACT_SAVE_RS 2
+#define ACT_DISCARD 3
+#define ACT_SAVE_EX 4
+#define ACT_EXIT 5
 #define ACT_Y 8                  // first action row
-static uint8_t act[8];
+static uint8_t act[5];
 static uint8_t act_n;
 
 static const char *act_text(uint8_t a) {
-  if (a == ACT_COPY) return other_vol() == 1 ? "Copy it to sd:/" : "Copy it to flash:/";
-  if (a == ACT_RESTORE) return "Restore the backup";
-  if (a == ACT_DEFAULTS) return "Default settings";
-  if (a == ACT_CHECK) return "Check the config";
   if (a == ACT_SAVE) return "Save";
   if (a == ACT_SAVE_EX) return "Save and exit";
   if (a == ACT_EXIT) return unsaved ? "Exit, do not save" : "Exit to the boot menu";
@@ -997,22 +969,6 @@ static void draw_actions(uint8_t sel) {
     row(ACT_Y + i, "", act_text(act[i]));
     put_multi_attr_xy(PAGE_X, ACT_Y + i, i == sel ? ATTR_SEL : ATTR_BODY, PAGE_W);
   }
-}
-
-static void page_config(void) {
-  page_clear();
-  act_n = 0;
-  if (config_state()) { row(3, "", error_description); return; }
-  row(3, "In use   ", cfg_used == 1 ? "sd:/mzpico.ini" : cfg_used == 2 ? "flash:/mzpico.ini" : "none (defaults)");
-  row(4, "sd:/     ", sd_present ? files_text(cfg_files & 1, cfg_files & 4) : "no card");
-  row(5, "flash:/  ", files_text(cfg_files & 2, cfg_files & 8));
-  row(6, "", "Read at start: sd:/ first");
-  if (can_copy()) act[act_n++] = ACT_COPY;
-  if (has_backup()) act[act_n++] = ACT_RESTORE;
-  act[act_n++] = ACT_DEFAULTS;
-  act[act_n++] = ACT_CHECK;
-  draw_actions(0xFF);
-  row(ACT_Y + 5, "", "Applied by a restart: Exit");
 }
 
 // What Save or Discard did, shown once on the Exit page
@@ -1032,8 +988,13 @@ static void page_exit(void) {
     act[act_n++] = ACT_EXIT;
   } else {
     row(3, "", "Nothing to save.");
+    if (restart_due) {
+      row(4, "", "The loaded settings are used");
+      row(5, "", "after a restart.");
+      act[act_n++] = ACT_RESTART;
+    }
     act[act_n++] = ACT_EXIT;
-    act[act_n++] = ACT_RESTART;
+    if (!restart_due) act[act_n++] = ACT_RESTART;
   }
   draw_actions(0xFF);
   row(19, "Devices, RAM disks and ports", "");
@@ -1054,69 +1015,6 @@ static void outcome(uint8_t failed, const char *ok_text) {
   row(17, "", failed ? error_description : ok_text);
   footer("any key");
   wait_key();
-}
-
-// Copy, swap and defaults work on the files, not on the unsaved changes
-static uint8_t is_unsaved(void) {
-  if (!unsaved) return 0;
-  strcpy(error_description, "Save or discard first: Exit");
-  outcome(1, "");
-  return 1;
-}
-
-// The in-use file to the other volume; an existing copy there becomes its
-// mzpico.bak first
-static void config_copy(void) {
-  char src[24], dst[24], bak[24];
-  uint8_t v = other_vol(), r = 0, moved = 0;
-  if (is_unsaved()) return;
-  if (!can_copy() || !confirm(v == 1 ? "Copy it to sd:/? Y/N" : "Copy it to flash:/? Y/N")) return;
-  cfg_path(src, cfg_used, "mzpico.ini");
-  cfg_path(dst, v, "mzpico.ini");
-  cfg_path(bak, v, "mzpico.bak");
-  if (cfg_files & (v == 1 ? 1 : 2)) {
-    fs_unlink(bak);                     // no older backup is fine
-    r = fs_rename(dst, bak);
-    moved = !r;
-  }
-  if (!r) {
-    r = copy_file(src, dst);            // the card removes a partial copy
-    if (r && moved) fs_rename(bak, dst);   // put the old one back
-  }
-  outcome(r, "Copied");
-}
-
-// Swap mzpico.ini and mzpico.bak in the in-use volume (undoable)
-static void config_restore(void) {
-  char ini[24], bak[24], tmp[24];
-  uint8_t r;
-  if (is_unsaved()) return;
-  if (!has_backup() || !confirm("Swap .ini and .bak? Y/N")) return;
-  cfg_path(ini, cfg_used, "mzpico.ini");
-  cfg_path(bak, cfg_used, "mzpico.bak");
-  cfg_path(tmp, cfg_used, "mzpico.tmp");
-  fs_unlink(tmp);
-  r = fs_rename(ini, tmp);
-  if (!r) {
-    r = fs_rename(bak, ini);
-    if (r) fs_rename(tmp, ini);         // never leave the volume without mzpico.ini
-    else r = fs_rename(tmp, bak);
-  }
-  outcome(r, "Swapped: restart to use it");
-}
-
-// The built-in default configuration into the in-use volume (sd:/ when
-// none is in use and a card is present); the current file is kept as .bak
-static void config_defaults(void) {
-  uint8_t st[4];
-  uint8_t v = cfg_used ? cfg_used : (sd_present ? 1 : 2), r;
-  if (is_unsaved()) return;
-  if (!confirm("Default settings? Y/N")) return;
-  uc_cmd(cmdX_INIDEFAULT);
-  uc_wstr(v == 1 ? "sd:" : "flash:");
-  uc_status4(st);
-  r = check_error(st);
-  outcome(r, "Written (old one: .bak)");
 }
 
 // ---- INICHECK 0xB3 (firmware 0.8.0+): the card test-parses the
@@ -1269,24 +1167,28 @@ static uint8_t ck_show(uint8_t asking) {
   }
 }
 
-static void config_check(void) {
-  uint8_t r;
-  row(17, "", "Checking mzpico.ini...");
+// "Check for problems" on the Config page
+static void config_check(const char *page) {
+  uint8_t r, sel = f_sel, top = f_top;
+  msg("Checking mzpico.ini...");
   r = ck_load();
-  if (r == 1) strcpy(error_description, "Needs firmware 0.8.0+");
-  if (!r && ck_n) {
+  if (r) { msg(error_description); return; }
+  if (ck_n) {
     r = ck_show(0);
+    page_clear();
+    form_load(page);
+    f_sel = sel; f_top = top;
     if (!r) return;
-    page_config();
-    r--;
+    if (r == 2) { msg(error_description); return; }
   }
-  outcome(r, "No problems found");
+  msg("No problems found");
 }
 
 // Everything unsaved into mzpico.ini, after a look at what the card makes of
 // it. restart: a restart follows, and the question about problems says so.
 // 1 = saved; 0 = not (said), the changes are still there
 static uint8_t save_all(uint8_t restart) {
+  uint8_t l = loaded;                  // the answer to SAVE clears it
   page_clear();
   row(3, "", "Checking mzpico.ini...");
   // a card that cannot check it must not keep anyone from saving
@@ -1295,7 +1197,10 @@ static uint8_t save_all(uint8_t restart) {
     page_clear();
   }
   row(3, "", "Saving...");
-  if (!draft_cmd(OP_SAVE, 0)) return 1;
+  if (!draft_cmd(OP_SAVE, 0)) {
+    if (l) restart_due = 1;
+    return 1;
+  }
   row(3, "Not saved:", "");
   row(4, "", error_description);
   row(6, "", "The changes are still here.");
@@ -1375,11 +1280,14 @@ static void to_menu(void) {
   read_and_execute();
 }
 
-// CR on the Config or the Exit page: the cursor moves into the page. Up/Down
-// picks an action, CR runs it, ESC returns to the page list. So does an action
-// of the Exit page that ran and did not leave Setup (its rows are others now);
-// a question answered with N stays.
-static void act_focus(uint8_t id) {
+// CR on the Exit page: the cursor moves into it. Up/Down picks an action, CR
+// runs it, ESC returns to the page list. So does an action that ran and did
+// not leave Setup (its rows are others now), and a save that was given up at
+// the list of problems ("Save anyway?", or "Restart anyway?" of "Save and
+// restart"): they are mended on the other pages. N to a plain question
+// ("Discard changes?", "Save and restart?") stays here, and so does giving up
+// "Restart the card".
+static void act_focus(void) {
   uint8_t k, sel = 0;
   for (;;) {
     if (!act_n) return;
@@ -1392,11 +1300,7 @@ static void act_focus(uint8_t id) {
     else if (k == 0x11 && sel + 1 < act_n) sel++;
     else if (k == 0x0d || k == 0x0a) {
       k = act[sel];
-      if (k == ACT_COPY) config_copy();
-      else if (k == ACT_RESTORE) config_restore();
-      else if (k == ACT_DEFAULTS) config_defaults();
-      else if (k == ACT_CHECK) config_check();
-      else if (k == ACT_EXIT) to_menu();
+      if (k == ACT_EXIT) to_menu();
       else if (k == ACT_SAVE_EX) {
         if (save_all(0)) to_menu();
         return;
@@ -1415,8 +1319,7 @@ static void act_focus(uint8_t id) {
           return;
         }
       } else restart_card();
-      if (id == K_EXIT) page_exit();
-      else page_config();              // files may have changed
+      page_exit();
     }
   }
 }
@@ -1980,7 +1883,6 @@ static void draw_page(uint8_t i) {
   if (id == K_CARD) { page_card(); keys = "Up/Dn page   R refresh   ESC exit page"; }
   else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn  CR network  A advanced  ESC"; }
   else if (id == K_SOUND) page_sound();
-  else if (id == K_CONFIG) page_config();
   else if (id == K_CLOCK) page_clock();
   else if (id == K_EXIT) { page_exit(); keys = "Up/Dn page   CR enter"; }
   else form_page(pages[i].name);
@@ -2043,7 +1945,7 @@ void main(void) {
     if (k != 0x0d && k != 0x0a) continue;
     if (id == K_WIFI) wifi_change();
     else if (id == K_SOUND) sound_focus();
-    else if (id == K_CONFIG || id == K_EXIT) act_focus(id);
+    else if (id == K_EXIT) act_focus();
     else if (id == K_CLOCK) clock_focus();
     else if (form_list_page) { f_sel = 0; f_top = 0; form_run(pages[sel].name); }
     draw_page(sel);

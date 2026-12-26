@@ -158,6 +158,9 @@ static const char *fatfs_text(uint8_t code) {
     case 17: return "Out of memory";
     case 20: return "flash:/ is full";     // the firmware's own (ff_full.hpp)
     case 21: return "sd:/ is full";
+#ifdef MZ_SETUP
+    case 22: return "sd:/ ini could not be moved";
+#endif
     default: return "FS error";
   }
 }
@@ -360,24 +363,7 @@ uint8_t get_wifi_status(void) {
   return wifi_read(&b, 1);
 }
 
-#ifndef MZ_SETUP
-// Firmware version text from REV, e.g. "MZPico v0.7.0 Deluxe W";
-// returns 0 and fills out (zero-terminated), nonzero when unavailable
-uint8_t get_fw_version(char *out, uint8_t n) {
-  uint8_t st[4];
-  uint8_t i = 0;
-  char c;
-
-  uc_cmd(cmdREV);
-  uc_status4(st);
-  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 1;
-  while (i < n - 1 && (c = (char)uc_rd()) != 0x0d && c) out[i++] = c;
-  out[i] = 0;
-  return i == 0;
-}
-
-#endif
-
+#ifdef MZ_SETUP                  // the WiFi page
 // The card's IPv4 address; returns 0 and fills ip[4] when connected
 uint8_t get_wifi_ip(uint8_t *ip) {
   uint8_t b[5];
@@ -399,6 +385,7 @@ uint8_t wifi_ip_text(char *out) {
   *o = 0;
   return 0;
 }
+#endif
 
 // The configured SSID (empty when none or older firmware)
 #ifdef MZ_SETUP
@@ -512,6 +499,7 @@ uint8_t get_mounts(char *buf, uint8_t max) {
 
 #endif
 
+#ifndef MZ_SETUP                 // setup touches no files and has its own set_config (change_key)
 static uint8_t simple_cmd_done(void) {
   uint8_t st[4];
   uc_status4(st);
@@ -519,20 +507,17 @@ static uint8_t simple_cmd_done(void) {
 }
 
 uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return simple_cmd_done(); }
-#ifndef MZ_SETUP
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
-#endif
-#ifndef MZ_SETUP                 // it has its own (change_key)
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }
-#endif
 uint8_t copy_file(const char *src, const char *dst) {
   uc_cmd(cmdX_COPY); uc_wstr(src); uc_wstr(dst); return simple_cmd_done();
 }
 uint8_t fs_rename(const char *old_path, const char *new_path) {
   uc_cmd(cmdRENAME); uc_wstr(old_path); uc_wstr(new_path); return simple_cmd_done();
 }
+#endif
 
 static void get_uppercase_ext(const char *path, char *ext) {
   const char *dot = strrchr(path, '.');
@@ -781,7 +766,7 @@ _rb_qd_bad:
 _rb_tape:
     ; Tape: the ROM E-half is used only for ECFC (identical in every ROM
     ; variant); screen output goes through the monitor (0x0012 PRNT with
-    ; the 0xC6 clear code, 0x000C space, 0x0018 message) and the message
+    ; ASCII 0x16 = clear; 0xC6 is its display code and prints a sign, 0x000C space, 0x0018 message) and the message
     ; texts live in this bridge - so this path works with any ROM that
     ; keeps the standard monitor tape API (0x001E, 0x0027, 0x002A).
     ld sp, 0x10F0
@@ -798,7 +783,7 @@ _rb_tape:
     ld a, (hl)
     and 0x10
     jr nz, _rb_t_go
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     call 0x0006
     call 0x0006
@@ -811,14 +796,14 @@ _rb_t_wait:
     and 0x10
     jr z, _rb_t_wait
 _rb_t_go:
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     call 0x0006
     ld de, REL(_rb_msg_looking)
     rst 0x18
     call 0x0027
     jr c, _rb_tape_err
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     ld de, REL(_rb_msg_loading)
     rst 0x18
