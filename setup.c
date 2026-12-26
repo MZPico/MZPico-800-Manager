@@ -1411,7 +1411,7 @@ static void snd_test(void) {
 // CR on the Sound page: Up/Down picks a slider, Left/Right moves it by 5
 // (SHIFT: by 1) and the card plays it at once; leaving the row saves it
 static void sound_focus(void) {
-  uint8_t k, sel, step, old, at = 0xFF;
+  uint8_t k, sel, step, old, at = 0xFF, failed = 0;
   FROW *r;
   // the sliders are the last rows of the page
   sel = 0;
@@ -1426,10 +1426,12 @@ static void sound_focus(void) {
       at = sel;
     }
     snd_row(sel, 1);
-    footer("Lt/Rt move SHIFT fine T test ESC");
+    if (failed) footer("ESC again: leave, not saved");
+    else footer("Lt/Rt move SHIFT fine T test ESC");
     // inkey, not wait_key: a held key repeats like in BASIC
     while (!(k = inkey()));
     if (k == 0x14 || k == 0x13) {
+      failed = 0;
       old = r->num;
       step = 5;
       if (key_shift) step = 1;
@@ -1445,7 +1447,11 @@ static void sound_focus(void) {
     if (k == 'T' || k == 't') { snd_test(); continue; }
     // only leaving the row saves it: ESC/CR leave the page, Up/Down the row
     if (k == 0x1b || k == 0x0d || k == 0x0a) {
-      if (snd_save(r)) continue;          // not saved: stay, the error stays visible
+      if (snd_save(r)) {                  // not saved: stay, the error stays visible
+        if (!failed || k != 0x1b) { failed = 1; continue; }
+        r->num = snd_saved;               // a second ESC: back to the level the ini has
+        audio_set(snd_saved);
+      }
       snd_row(sel, 0);
       return;
     }
