@@ -460,7 +460,9 @@ static void pk_go(uint8_t mode, uint8_t kind, const char *name) {
   if (pk_load(mode, kind, name) != 1) return;
   if (pk_load(PK_FIRST, 0, "")) {
     pk_dir[0] = 0;
-    pk_load(PK_FIRST, 0, "");
+    // not even the volumes: an empty window. The old one's names belong to
+    // the directory that was left, a pick would lose their path
+    if (pk_load(PK_FIRST, 0, "")) { pk_n = 0; pk_flags = 0; pk_sel = 0; }
   }
   msg(error_description);
 }
