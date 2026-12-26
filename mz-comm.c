@@ -360,24 +360,7 @@ uint8_t get_wifi_status(void) {
   return wifi_read(&b, 1);
 }
 
-#ifndef MZ_SETUP
-// Firmware version text from REV, e.g. "MZPico v0.7.0 Deluxe W";
-// returns 0 and fills out (zero-terminated), nonzero when unavailable
-uint8_t get_fw_version(char *out, uint8_t n) {
-  uint8_t st[4];
-  uint8_t i = 0;
-  char c;
-
-  uc_cmd(cmdREV);
-  uc_status4(st);
-  if (check_error(st) || !(st[0] & UC_ST_OUTPUT)) return 1;
-  while (i < n - 1 && (c = (char)uc_rd()) != 0x0d && c) out[i++] = c;
-  out[i] = 0;
-  return i == 0;
-}
-
-#endif
-
+#ifdef MZ_SETUP                  // the WiFi page
 // The card's IPv4 address; returns 0 and fills ip[4] when connected
 uint8_t get_wifi_ip(uint8_t *ip) {
   uint8_t b[5];
@@ -399,6 +382,7 @@ uint8_t wifi_ip_text(char *out) {
   *o = 0;
   return 0;
 }
+#endif
 
 // The configured SSID (empty when none or older firmware)
 #ifdef MZ_SETUP
