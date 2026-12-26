@@ -1423,6 +1423,7 @@ static void sound_focus(void) {
     if (sel != at) {
       if (form_field("sound", sel)) { row(MSG_Y, "", error_description); return; }
       snd_saved = r->num;
+      failed = 0;
       at = sel;
     }
     snd_row(sel, 1);
