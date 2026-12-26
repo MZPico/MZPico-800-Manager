@@ -20,7 +20,7 @@ typedef struct {
   uint8_t (*execute)(void);
 } menu_entry_t;
 
-// One slot more than the configured entries may fill: Settings always fits
+// One slot more than the configured entries may fill: Setup always fits
 menu_entry_t menu[MAX_MENU_ITEMS + 1];
 static uint8_t menu_limit;   // entries allowed (the terminator takes one slot more)
 
@@ -242,10 +242,10 @@ void init_menu(void) {
     add_menu_entry(menu_key, menu_desc, NULL, exec_with_mount_factory(action));
   }
 
-  // Settings last, so an ini key_s entry keeps the S key
+  // Setup last, so an ini key_s entry keeps the S key
   for (int i = 0; menu[i].key != 0x00; i++) if (menu[i].key == 'S') return;
-  menu_limit = MAX_MENU_ITEMS;         // the reserved slot: a full menu keeps Settings
-  add_menu_entry('S', "Settings", NULL, execute_settings);
+  menu_limit = MAX_MENU_ITEMS;         // the reserved slot: a full menu keeps Setup
+  add_menu_entry('S', "Setup", NULL, execute_settings);
 }
 
 static const char *title_msg;

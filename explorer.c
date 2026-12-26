@@ -854,7 +854,7 @@ void add_to_menu(void) {
   k = wait_key();
   if (k >= 'a' && k <= 'z') k -= 32;
   if (!((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9'))) { overlay_close(); return; }
-  // S is Settings: an ini key_s entry would hide it from the boot menu
+  // S is Setup: an ini key_s entry would hide it from the boot menu
   if (k == 'F' || k == 'Q' || k == 'C' || k == 'M' || k == 'S') { overlay_close(); show_error("F Q C M S are built-in keys"); return; }
   keyname[0] = k; keyname[1] = 0;
   info_line(10, "Key: ", keyname);
