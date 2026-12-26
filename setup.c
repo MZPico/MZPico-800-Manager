@@ -851,14 +851,16 @@ static const char *files_text(uint8_t ini, uint8_t bak) {
 #define ACT_RESTORE 1
 #define ACT_DEFAULTS 2
 #define ACT_RESTART 3
+#define ACT_CHECK 4
 #define ACT_Y 8                  // first action row
-static uint8_t act[4];
+static uint8_t act[5];
 static uint8_t act_n;
 
 static const char *act_text(uint8_t a) {
   if (a == ACT_COPY) return other_vol() == 1 ? "Copy it to sd:/" : "Copy it to flash:/";
   if (a == ACT_RESTORE) return "Restore the backup";
   if (a == ACT_DEFAULTS) return "Default settings";
+  if (a == ACT_CHECK) return "Check the config";
   return "Restart the card";
 }
 
@@ -882,6 +884,7 @@ static void page_config(void) {
   if (can_copy()) act[act_n++] = ACT_COPY;
   if (has_backup()) act[act_n++] = ACT_RESTORE;
   act[act_n++] = ACT_DEFAULTS;
+  act[act_n++] = ACT_CHECK;
   act[act_n++] = ACT_RESTART;
   draw_actions(0xFF);
   row(ACT_Y + 5, "", "Restart to apply changes");
@@ -953,6 +956,173 @@ static void config_defaults(void) {
   outcome(r, "Written (old one: .bak)");
 }
 
+// ---- INICHECK 0xB3 (firmware 0.8.0+): the card test-parses the
+// mzpico.ini its next start will load and streams what is wrong with it,
+// errors first (the firmware's ini_check.hpp) ----
+
+#define cmdX_INICHECK 0xB3
+#define CK_MAX 16                // the card sends at most 16
+#define CK_ERROR 2               // sev: the card will not start, or the menu is lost
+#define CK_WIN 5                 // problems on the screen, three rows each
+#define CK_Y 4                   // first row of the first one
+#define ATTR_ERR 0x72            // white on red
+typedef struct { uint8_t sev; uint8_t code; char sec[16]; char key[20]; char line1[29]; char line2[29]; } CKREC;   // 96 bytes, as sent
+static CKREC ck[CK_MAX];
+static uint8_t ck_n, ck_err;     // problems, and how many of them are errors (they come first)
+
+// Nonzero: the card cannot tell (error_description) - older firmware
+static uint8_t ck_load(void) {
+  uint8_t st[4];
+  uint8_t r;
+  ck_n = 0;
+  ck_err = 0;
+  uc_cmd(cmdCLOSE);                    // it refuses while a file is open
+  uc_cmd(cmdX_INICHECK);
+  uc_status4(st);
+  r = check_error(st);
+  if (r) return r;
+  while ((st[0] & UC_ST_STREAM) && ck_n < CK_MAX) {
+    uc_read((uint8_t *)&ck[ck_n], sizeof(CKREC));
+    if (ck[ck_n].sev == CK_ERROR) ck_err++;
+    ck_n++;
+    uc_status4(st);
+  }
+  return 0;
+}
+
+// "ERROR [fdc] read_ports"; a problem of a file has no section, only its name
+static void ck_head(char *o, CKREC *c) {
+  o[0] = 0;
+  if (c->sev == CK_ERROR) strcpy(o, "ERROR ");
+  if (c->sec[0]) {
+    strcat(o, "[");
+    strcat(o, c->sec);
+    strcat(o, "] ");
+  } else if (!c->key[0]) strcat(o, "mzpico.ini");
+  strcat(o, c->key);
+}
+
+// The problems from top on; sel = the one with the cursor (0xFF: none)
+static void ck_draw(uint8_t top, uint8_t sel) {
+  char t[48];
+  char *o;
+  uint8_t i, y = CK_Y, a;
+  for (i = top; i < top + CK_WIN; i++) {
+    if (i >= ck_n) {
+      list_row(y++, "", ATTR_BODY);
+      list_row(y++, "", ATTR_BODY);
+      list_row(y++, "", ATTR_BODY);
+      continue;
+    }
+    ck_head(t, &ck[i]);
+    a = ATTR_LABEL;
+    if (ck[i].sev == CK_ERROR) a = ATTR_ERR;
+    if (i == sel) a = ATTR_SEL;
+    list_row(y++, t, a);
+    list_row(y++, ck[i].line1, ATTR_BODY);
+    list_row(y++, ck[i].line2, ATTR_BODY);
+  }
+  if (ck_n <= CK_WIN) return;
+  o = dec(t, top + 1);
+  *o++ = '-';
+  i = top + CK_WIN;
+  o = dec(o, i);
+  strcpy(o, " of ");
+  dec(o + 4, ck_n);
+  row(CK_Y + 3 * CK_WIN, "", t);
+}
+
+// "2 errors, 1 warning"; the last record of a cut list (code 21, about
+// nothing) only says how many are missing
+#define CK_MORE 21
+static void ck_count(void) {
+  char t[40];
+  char *o = t;
+  uint8_t w = ck_n - ck_err, more = 0;
+  CKREC *c = &ck[ck_n - 1];
+  if (c->code == CK_MORE && !c->key[0]) { more = 1; w--; }
+  if (ck_err) {
+    o = dec(o, ck_err);
+    strcpy(o, ck_err == 1 ? " error" : " errors");
+    o += strlen(o);
+    if (w) { strcpy(o, ", "); o += 2; }
+  }
+  if (w) {
+    o = dec(o, w);
+    strcpy(o, w == 1 ? " warning" : " warnings");
+  }
+  if (more) strcat(t, ", more");
+  row(3, "", t);
+}
+
+// The list of problems. asking: "Restart anyway?" below it - Y, N/ESC, CR
+// takes the default (No with an error in the list); returns 1 = restart.
+// Else a cursor in it, CR opens the settings of the section and the check
+// runs again; returns 0 = left, 1 = no problem any more, 2 = it failed
+static uint8_t ck_show(uint8_t asking) {
+  char page[18];
+  uint8_t k, sel = 0, top = 0;
+  for (;;) {
+    page_clear();
+    row(2, "Problems in mzpico.ini", "");
+    ck_count();
+    if (asking) {
+      if (ck_err) {
+        row(20, "", "The menu may not come back!");
+        put_multi_attr_xy(PAGE_X, 20, ATTR_ERR, PAGE_W);
+        row(21, "", "Restart anyway? Y/N");
+        footer("Up/Dn scroll  Y restart  CR,N,ESC no");
+      } else {
+        row(21, "", "Restart anyway? Y/N");
+        footer("Up/Dn scroll  CR,Y restart  N,ESC no");
+      }
+    } else footer("Up/Dn select  CR its settings  ESC");
+    for (;;) {
+      ck_draw(top, asking ? 0xFF : sel);
+      k = wait_key();
+      if (k == 0x1b) return 0;
+      if (asking) {
+        if (k == 'Y' || k == 'y') return 1;
+        if (k == 'N' || k == 'n') return 0;
+        if (k == 0x0d || k == 0x0a) return ck_err ? 0 : 1;
+        if (k == 0x12 && top) top--;
+        else if (k == 0x11 && top + CK_WIN < ck_n) top++;
+        continue;
+      }
+      if (k == 0x12 && sel) sel--;
+      else if (k == 0x11 && sel + 1 < ck_n) sel++;
+      if (sel < top) top = sel;
+      if (sel >= top + CK_WIN) top = sel - CK_WIN + 1;
+      if ((k == 0x0d || k == 0x0a) && ck[sel].sec[0]) break;
+    }
+    // the section's keys, as on Options; what was mended is gone from the list
+    page[0] = '=';
+    strcpy(page + 1, ck[sel].sec);
+    form_open(page);
+    page_clear();
+    row(3, "", "Checking...");
+    if (ck_load()) return 2;
+    if (!ck_n) return 1;
+    if (sel >= ck_n) sel = ck_n - 1;
+    if (sel < top) top = sel;
+    if (ck_n <= CK_WIN) top = 0;
+  }
+}
+
+static void config_check(void) {
+  uint8_t r;
+  row(17, "", "Checking mzpico.ini...");
+  r = ck_load();
+  if (r == 1) strcpy(error_description, "Needs firmware 0.8.0+");
+  if (!r && ck_n) {
+    r = ck_show(0);
+    if (!r) return;
+    page_config();
+    r--;
+  }
+  outcome(r, "No problems found");
+}
+
 // ~2 s at 3.5 MHz without touching any port: 5 x 54600 x 26 T-states
 static void delay_2s(void) __naked {
   __asm
@@ -982,6 +1152,13 @@ static void restart_card(void) {
   uint8_t b[64];
   uint8_t count, tries;
   if (!confirm("Restart the card? Y/N")) return;
+  // the ini the card will start with: problems are shown first. A card
+  // that cannot check it (older firmware) restarts as it always did
+  row(17, "", "Checking mzpico.ini...");
+  if (!ck_load() && ck_n) {
+    if (!ck_show(1)) return;
+    page_clear();
+  }
   if (get_card_info(b)) { outcome(1, ""); return; }
   count = b[0] >= 2 ? b[55] + 1 : 0;
   uc_cmd(cmdX_RESTART);
@@ -1023,6 +1200,7 @@ static void config_focus(void) {
       if (k == ACT_COPY) config_copy();
       else if (k == ACT_RESTORE) config_restore();
       else if (k == ACT_DEFAULTS) config_defaults();
+      else if (k == ACT_CHECK) config_check();
       else restart_card();
       page_config();                   // files may have changed
     }
