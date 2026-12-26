@@ -1009,6 +1009,9 @@ static void page_config(void) {
   row(ACT_Y + 5, "", "Applied by a restart: Exit");
 }
 
+// What Save or Discard did, shown once on the Exit page
+static const char *exit_note;
+
 // With something unsaved a restart is "Save and restart", or a discard first
 static void page_exit(void) {
   page_clear();
@@ -1029,6 +1032,8 @@ static void page_exit(void) {
   draw_actions(0xFF);
   row(19, "Devices, RAM disks and ports", "");
   row(20, "change with a restart.", "");
+  if (exit_note) row(17, "", exit_note);
+  exit_note = 0;
 }
 
 static uint8_t confirm(const char *question) {
@@ -1365,7 +1370,9 @@ static void to_menu(void) {
 }
 
 // CR on the Config or the Exit page: the cursor moves into the page. Up/Down
-// picks an action, CR runs it, ESC returns to the page list.
+// picks an action, CR runs it, ESC returns to the page list. So does an action
+// of the Exit page that ran and did not leave Setup (its rows are others now);
+// a question answered with N stays.
 static void act_focus(uint8_t id) {
   uint8_t k, sel = 0;
   for (;;) {
@@ -1386,14 +1393,21 @@ static void act_focus(uint8_t id) {
       else if (k == ACT_EXIT) to_menu();
       else if (k == ACT_SAVE_EX) {
         if (save_all(0)) to_menu();
+        return;
       } else if (k == ACT_SAVE) {
-        if (save_all(0)) { page_exit(); outcome(0, "Saved"); sel = 0; }
+        if (save_all(0)) exit_note = "Saved";
+        return;
       } else if (k == ACT_SAVE_RS) {
         if (confirm("Save and restart? Y/N")) {
           if (save_all(1)) { page_clear(); restart_now(); }
+          return;
         }
       } else if (k == ACT_DISCARD) {
-        if (confirm("Discard changes? Y/N")) { k = draft_cmd(OP_DISCARD, 0); outcome(k, "Discarded"); sel = 0; }
+        if (confirm("Discard changes? Y/N")) {
+          exit_note = "Discarded";
+          if (draft_cmd(OP_DISCARD, 0)) exit_note = error_description;
+          return;
+        }
       } else restart_card();
       if (id == K_EXIT) page_exit();
       else page_config();              // files may have changed
