@@ -158,6 +158,9 @@ static const char *fatfs_text(uint8_t code) {
     case 17: return "Out of memory";
     case 20: return "flash:/ is full";     // the firmware's own (ff_full.hpp)
     case 21: return "sd:/ is full";
+#ifdef MZ_SETUP
+    case 22: return "sd:/ ini could not be moved";
+#endif
     default: return "FS error";
   }
 }
@@ -496,6 +499,7 @@ uint8_t get_mounts(char *buf, uint8_t max) {
 
 #endif
 
+#ifndef MZ_SETUP                 // setup touches no files and has its own set_config (change_key)
 static uint8_t simple_cmd_done(void) {
   uint8_t st[4];
   uc_status4(st);
@@ -503,20 +507,17 @@ static uint8_t simple_cmd_done(void) {
 }
 
 uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return simple_cmd_done(); }
-#ifndef MZ_SETUP
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
-#endif
-#ifndef MZ_SETUP                 // it has its own (change_key)
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }
-#endif
 uint8_t copy_file(const char *src, const char *dst) {
   uc_cmd(cmdX_COPY); uc_wstr(src); uc_wstr(dst); return simple_cmd_done();
 }
 uint8_t fs_rename(const char *old_path, const char *new_path) {
   uc_cmd(cmdRENAME); uc_wstr(old_path); uc_wstr(new_path); return simple_cmd_done();
 }
+#endif
 
 static void get_uppercase_ext(const char *path, char *ext) {
   const char *dot = strrchr(path, '.');
