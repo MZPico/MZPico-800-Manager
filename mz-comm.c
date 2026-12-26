@@ -213,6 +213,7 @@ uint8_t check_error(uint8_t *st) {
   return st[2] ? st[2] : 0xff;
 }
 
+#ifndef MZ_SETUP
 static uint32_t le32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -336,6 +337,8 @@ uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entr
   return 0;
 }
 
+#endif
+
 // WIFISTATUS: state, then (MZPico 0.7.0+) the IPv4 address, then
 // the configured SSID, NUL-terminated. Reads up to n bytes into b (fewer
 // from older firmware); returns the state, 0xFF when unavailable.
@@ -355,6 +358,7 @@ uint8_t get_wifi_status(void) {
   return wifi_read(&b, 1);
 }
 
+#ifndef MZ_SETUP
 // Firmware version text from REV, e.g. "MZPico v0.7.0 Deluxe W";
 // returns 0 and fills out (zero-terminated), nonzero when unavailable
 uint8_t get_fw_version(char *out, uint8_t n) {
@@ -369,6 +373,8 @@ uint8_t get_fw_version(char *out, uint8_t n) {
   out[i] = 0;
   return i == 0;
 }
+
+#endif
 
 // The card's IPv4 address; returns 0 and fills ip[4] when connected
 uint8_t get_wifi_ip(uint8_t *ip) {
@@ -393,6 +399,18 @@ uint8_t wifi_ip_text(char *out) {
 }
 
 // The configured SSID (empty when none or older firmware)
+#ifdef MZ_SETUP
+// ... and the flags byte that follows it (MZPico 0.8.0+, else 0): bit 0 =
+// a password is stored that this card cannot read (written by another one)
+uint8_t get_wifi_ssid(char *out) {
+  uint8_t b[5 + 33 + 1];
+
+  memset(b, 0, sizeof(b));
+  wifi_read(b, sizeof(b));
+  strcpy(out, (char *)b + 5);
+  return b[5 + strlen(out) + 1];
+}
+#else
 void get_wifi_ssid(char *out) {
   uint8_t b[5 + 33];
 
@@ -400,7 +418,9 @@ void get_wifi_ssid(char *out) {
   wifi_read(b, sizeof(b));
   strcpy(out, (char *)b + 5);
 }
+#endif
 
+#ifndef MZ_SETUP
 // Largest cloud file loadable right now (bytes); 0 = none or unknown
 uint32_t get_cloud_max(void) {
   uint8_t st[4];
@@ -452,6 +472,8 @@ uint8_t write_file(const char *path, const uint8_t *buf, uint16_t n) {
   return check_error(st);
 }
 
+#endif
+
 // FDDMOUNT into device dev (0-3 = floppy drives 1-4, 5 = Quick Disk); a
 // DSK/MZQ image or a directory, session-only like the ini mounts
 uint8_t mount_into(uint8_t dev, const char *path) {
@@ -467,6 +489,7 @@ uint8_t mount_into(uint8_t dev, const char *path) {
   return err ? 1 : 0;
 }
 
+#ifndef MZ_SETUP
 // Current mounts: lines "1:path" .. "4:path", "Q:path" (empty path = empty
 // drive), 0-terminated back to back in buf; returns the number of lines
 uint8_t get_mounts(char *buf, uint8_t max) {
@@ -485,6 +508,8 @@ uint8_t get_mounts(char *buf, uint8_t max) {
   return lines;
 }
 
+#endif
+
 static uint8_t simple_cmd_done(void) {
   uint8_t st[4];
   uc_status4(st);
@@ -492,7 +517,9 @@ static uint8_t simple_cmd_done(void) {
 }
 
 uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return simple_cmd_done(); }
+#ifndef MZ_SETUP
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
+#endif
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }
@@ -623,6 +650,10 @@ _read_and_execute_end:
   __endasm;
 }
 
+// The setup program boots nothing through the ROM: built with -DMZ_SETUP
+// it leaves out the bridge and the explorer/menu clients marked like this
+// (sccz80 links whole files, and setup needs the room).
+#ifndef MZ_SETUP
 // ---------------- ROM boot bridge (F / Q / C with error return) ----------------
 // The 9Z-504M ROM boot routines report errors by printing a message (DE)
 // and dropping into the ROM IPL menu, from which only a reset leads back
@@ -935,3 +966,4 @@ const char *rom_boot_error(void) {
 void execute_floppy(void) { rom_boot(0); }
 void execute_quickdisk(void) { rom_boot(1); }
 void execute_tape(void) { rom_boot(2); }
+#endif
