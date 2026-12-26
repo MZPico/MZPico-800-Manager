@@ -766,7 +766,7 @@ _rb_qd_bad:
 _rb_tape:
     ; Tape: the ROM E-half is used only for ECFC (identical in every ROM
     ; variant); screen output goes through the monitor (0x0012 PRNT with
-    ; the 0xC6 clear code, 0x000C space, 0x0018 message) and the message
+    ; ASCII 0x16 = clear; 0xC6 is its display code and prints a sign, 0x000C space, 0x0018 message) and the message
     ; texts live in this bridge - so this path works with any ROM that
     ; keeps the standard monitor tape API (0x001E, 0x0027, 0x002A).
     ld sp, 0x10F0
@@ -783,7 +783,7 @@ _rb_tape:
     ld a, (hl)
     and 0x10
     jr nz, _rb_t_go
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     call 0x0006
     call 0x0006
@@ -796,14 +796,14 @@ _rb_t_wait:
     and 0x10
     jr z, _rb_t_wait
 _rb_t_go:
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     call 0x0006
     ld de, REL(_rb_msg_looking)
     rst 0x18
     call 0x0027
     jr c, _rb_tape_err
-    ld a, 0xC6
+    ld a, 0x16
     call 0x0012
     ld de, REL(_rb_msg_loading)
     rst 0x18
