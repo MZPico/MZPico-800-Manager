@@ -466,7 +466,13 @@ static uint8_t form_set(const char *page, uint8_t act, const char *key, const ch
   uc_read(res, sizeof(res));
   msg(RS(R_MSG));
   if (res[0]) return 1;
-  if (form_load(page)) { msg(error_description); return 1; }
+  if (form_load(page)) {
+    // the change is made, but which page has it now came with the rows: a bit
+    // of no page keeps "unsaved" until the card is asked again
+    mark(un_lo, un_hi | 0x80);
+    msg(error_description);
+    return 1;
+  }
   if (res[1] != 0xFF) form_goto(res[1]);
   return 0;
 }
