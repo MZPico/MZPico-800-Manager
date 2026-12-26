@@ -8,6 +8,11 @@
 // The pages of settings are forms the card composes (FORM): this program
 // only draws their rows and edits them, so more settings cost no room here.
 //
+// Like a PC's BIOS setup: the card keeps every change in memory (its draft,
+// open from FORM PAGES on) and writes mzpico.ini on Save only - Config page,
+// the question on the way out, or the WiFi page's own. "*" in the title =
+// something is unsaved.
+//
 // Screen (explorer style): title bar, a page list on the left, the page on
 // the right, the page's keys in the footer. Cursor up/down picks a page,
 // the letters in the footer act on it, ESC goes back to the boot menu.
@@ -64,14 +69,49 @@ static uint8_t get_card_info(uint8_t *b) {
   return 0;
 }
 
-// WIFISET: the Pico leaves its network and joins this one (empty password
-// = open network), and saves both into [cloud] of the loaded mzpico.ini.
-// Returns the error code: 0 ok, 6 (FatFS) = switched but not saved.
-static uint8_t wifi_set(const char *ssid, const char *pass) {
+static uint8_t unsaved;          // the card holds changes that mzpico.ini does not have
+
+static void title(void) {
+  put_multi_char_xy(26, 0, ' ', 3);
+  put_multi_attr_xy(26, 0, ATTR_BODY, 3);
+  put_str_attr_xy(14, 0, "MZPico Setup", 0x70);
+  put_char_attr_xy(13, 0, 0xfe, 0x01);
+  if (unsaved) {
+    put_str_attr_xy(26, 0, " *", 0x70);
+    put_char_attr_xy(28, 0, 0xfd, 0x01);
+  } else put_char_attr_xy(26, 0, 0xfd, 0x01);
+}
+
+// What the card's last answer says about unsaved changes (0 = none)
+static void mark(uint8_t u) {
+  if (u) u = 1;
+  if (u == unsaved) return;
+  unsaved = u;
+  title();
+}
+
+// The end of a command that changes or saves: its error, or status byte 2,
+// which is 1 while something is unsaved
+static uint8_t changed(void) {
   uint8_t st[4];
-  uc_cmd(cmdX_WIFISET); uc_wstr(ssid); uc_wstr(pass);
+  uint8_t r;
   uc_status4(st);
-  return check_error(st);
+  r = check_error(st);
+  if (!r) mark(st[2]);
+  return r;
+}
+
+// SETCONFIG: one key of the card's draft ("" deletes it, key "*" the section)
+static uint8_t change_key(const char *section, const char *key, const char *value) {
+  uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value);
+  return changed();
+}
+
+// WIFISET: the Pico leaves its network and joins this one (empty password
+// = open network); both are an unsaved change. An error: nothing happened
+static uint8_t wifi_set(const char *ssid, const char *pass) {
+  uc_cmd(cmdX_WIFISET); uc_wstr(ssid); uc_wstr(pass);
+  return changed();
 }
 
 #define MAX_NETS 16
@@ -143,9 +183,7 @@ static void draw_frame(void) {
   uint8_t i;
   clrscr();
   border(0x09);
-  put_str_attr_xy(14, 0, "MZPico Setup", 0x70);
-  put_char_attr_xy(13, 0, 0xfe, 0x01);
-  put_char_attr_xy(26, 0, 0xfd, 0x01);
+  title();
   for (i = 0; i < 40; i++) {
     put_char_attr_xy(i, 1, ' ', ATTR_FRAME);
     put_char_attr_xy(i, 23, ' ', ATTR_FRAME);
@@ -167,7 +205,7 @@ static void draw_frame(void) {
 // with a widget and flags; everything else about the row under the cursor
 // (its ini section and key, the text an editor starts with, the two help
 // lines) comes with FIELD when the cursor gets there. A change goes back
-// with SET: the card checks it, writes mzpico.ini and answers with the
+// with SET: the card checks it, keeps it in its draft and answers with the
 // message to show and the row to select. Nothing about the ini keys is
 // known here, so a new page of settings costs no room in this program.
 
@@ -176,6 +214,8 @@ static void draw_frame(void) {
 #define OP_ROWS 1
 #define OP_FIELD 2
 #define OP_SET 3
+#define OP_SAVE 5                // writes the draft; section "cloud": the WiFi network alone
+#define OP_DISCARD 6             // drops it; n = 1: Settings is left
 #define A_SET 0                  // SET: write the value ("" deletes the key)
 #define A_NEXT 1                 // a toggle flips, a choice steps
 #define A_DEFAULT 2              // the key goes: back to its default
@@ -253,6 +293,16 @@ static uint8_t ask(const char *q) {
 
 static uint8_t is_del(uint8_t k) { return k == 0x60 || k == 0x10 || k == 0x7f || k == 0x08; }
 
+static uint8_t yn(void) {        // 1 Y, 0 N, 2 ESC
+  uint8_t k;
+  for (;;) {
+    k = wait_key();
+    if (k == 'Y' || k == 'y') return 1;
+    if (k == 'N' || k == 'n') return 0;
+    if (k == 0x1b) return 2;
+  }
+}
+
 static uint8_t form_cmd(uint8_t op, uint8_t n, const char *page, const char *sec, const char *key, const char *val) {
   uint8_t st[4];
   uc_cmd(cmdX_FORM);
@@ -262,6 +312,15 @@ static uint8_t form_cmd(uint8_t op, uint8_t n, const char *page, const char *sec
   uc_status4(st);
   form_st = st[0];
   return check_error(st);
+}
+
+// SAVE / DISCARD
+static uint8_t draft_cmd(uint8_t op, uint8_t n, const char *sec) {
+  uc_cmd(cmdX_FORM);
+  uc_wr(op);
+  uc_wr(n);
+  uc_wstr(""); uc_wstr(sec); uc_wstr(""); uc_wstr("");
+  return changed();
 }
 
 static uint8_t form_more(void) {
@@ -280,6 +339,7 @@ static uint8_t form_load(const char *page) {
   if (!(form_st & UC_ST_STREAM)) return 0;
   uc_read(cur, sizeof(FROW));                 // the header: version, flags, count, title
   form_list_page = cur[1] & 1;
+  mark(cur[1] & 2);
   if (cur[4]) row(3, "", CS(4));
   while (form_more() && rows_n < MAX_ROWS) uc_read((uint8_t *)&rows[rows_n++], sizeof(FROW));
   return 0;
@@ -787,9 +847,10 @@ static uint8_t pick_network(char *ssid, uint8_t *open) {
 }
 
 // Pick (or type) a network, the password for a secured one, then the Pico
-// joins it at once and keeps it in mzpico.ini [cloud]. Waits up to ~60 s
-// for the outcome; ESC stops waiting (the Pico keeps trying). The firmware
-// validates the lengths (SSID 1-32, password 0 or 8-63).
+// joins it at once. Waits up to ~60 s for the outcome; ESC stops waiting (the
+// Pico keeps trying). Connected, it can be saved here, without the other
+// changes; else it stays an unsaved change like them. The firmware validates
+// the lengths (SSID 1-32, password 0 or 8-63).
 static void wifi_change(void) {
   char ssid[33];
   char pass[64];
@@ -805,9 +866,7 @@ static void wifi_change(void) {
     if (!input_line(PAGE_X, 9, PAGE_W, pass, sizeof(pass))) return;
   }
   i = wifi_set(ssid, pass);
-  if (i && i != 6) { row(11, "", error_description); footer("any key"); wait_key(); return; }
-  // switched but not written: stays on screen next to the outcome
-  if (i) row(14, "", "Not saved to mzpico.ini");
+  if (i) { row(11, "", error_description); any_key(); return; }
   footer("ESC stop waiting");
   row(11, "", "Connecting...");
   for (t = 0; t < 240; t++) {          // ~0.25 s per check
@@ -816,13 +875,21 @@ static void wifi_change(void) {
     // CONNECTED only once the Pico has dropped the old network
     if (st == WIFI_STATUS_ERROR || (st == WIFI_STATUS_CONNECTED && t >= 4)) break;
   }
-  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) { row(11, "", "Connected"); row(12, "IP       ", line); }
+  if (st == WIFI_STATUS_CONNECTED && !wifi_ip_text(line)) {
+    row(12, "IP       ", line);
+    if (unsaved) {
+      row(11, "", "Connected. Save? Y/N");
+      footer("Y save   N keep it unsaved");
+      if (yn() != 1) return;
+      i = draft_cmd(OP_SAVE, 0, "cloud");
+      row(14, "", i ? error_description : "Saved");
+    } else row(11, "", "Connected");
+  }
   else row(11, "", st == WIFI_STATUS_ERROR ? "Failed: check name/password" : "Still connecting");
-  footer("any key");
-  wait_key();
+  any_key();
 }
 
-// ---- Config page: which mzpico.ini, copies, defaults, restart ----
+// ---- Config page: save, discard, which mzpico.ini, copies, defaults, restart ----
 
 #define cmdX_RESTART    0x91
 #define cmdX_INIDEFAULT 0x94
@@ -863,8 +930,11 @@ static const char *files_text(uint8_t ini, uint8_t bak) {
 #define ACT_DEFAULTS 2
 #define ACT_RESTART 3
 #define ACT_CHECK 4
+#define ACT_SAVE 5               // these three while something is unsaved,
+#define ACT_SAVE_RS 6            // then in the place of ACT_RESTART
+#define ACT_DISCARD 7
 #define ACT_Y 8                  // first action row
-static uint8_t act[5];
+static uint8_t act[8];
 static uint8_t act_n;
 
 static const char *act_text(uint8_t a) {
@@ -872,6 +942,9 @@ static const char *act_text(uint8_t a) {
   if (a == ACT_RESTORE) return "Restore the backup";
   if (a == ACT_DEFAULTS) return "Default settings";
   if (a == ACT_CHECK) return "Check the config";
+  if (a == ACT_SAVE) return "Save changes";
+  if (a == ACT_SAVE_RS) return "Save and restart";
+  if (a == ACT_DISCARD) return "Discard changes";
   return "Restart the card";
 }
 
@@ -892,13 +965,20 @@ static void page_config(void) {
   row(4, "sd:/     ", sd_present ? files_text(cfg_files & 1, cfg_files & 4) : "no card");
   row(5, "flash:/  ", files_text(cfg_files & 2, cfg_files & 8));
   row(6, "", "Read at start: sd:/ first");
+  if (unsaved) {
+    act[act_n++] = ACT_SAVE;
+    act[act_n++] = ACT_SAVE_RS;
+    act[act_n++] = ACT_DISCARD;
+  }
   if (can_copy()) act[act_n++] = ACT_COPY;
   if (has_backup()) act[act_n++] = ACT_RESTORE;
   act[act_n++] = ACT_DEFAULTS;
   act[act_n++] = ACT_CHECK;
-  act[act_n++] = ACT_RESTART;
+  // with something unsaved a restart is "Save and restart", or a discard first
+  if (!unsaved) act[act_n++] = ACT_RESTART;
   draw_actions(0xFF);
-  row(ACT_Y + 5, "", "Restart to apply changes");
+  if (unsaved) row(ACT_Y + 7, "", "* = changes are not saved");
+  else row(ACT_Y + 5, "", "Restart to apply changes");
 }
 
 static uint8_t confirm(const char *question) {
@@ -915,11 +995,20 @@ static void outcome(uint8_t failed, const char *ok_text) {
   wait_key();
 }
 
+// Copy, swap and defaults work on the files, not on the unsaved changes
+static uint8_t is_unsaved(void) {
+  if (!unsaved) return 0;
+  strcpy(error_description, "Save or discard first");
+  outcome(1, "");
+  return 1;
+}
+
 // The in-use file to the other volume; an existing copy there becomes its
 // mzpico.bak first
 static void config_copy(void) {
   char src[24], dst[24], bak[24];
   uint8_t v = other_vol(), r = 0, moved = 0;
+  if (is_unsaved()) return;
   if (!can_copy() || !confirm(v == 1 ? "Copy it to sd:/? Y/N" : "Copy it to flash:/? Y/N")) return;
   cfg_path(src, cfg_used, "mzpico.ini");
   cfg_path(dst, v, "mzpico.ini");
@@ -940,6 +1029,7 @@ static void config_copy(void) {
 static void config_restore(void) {
   char ini[24], bak[24], tmp[24];
   uint8_t r;
+  if (is_unsaved()) return;
   if (!has_backup() || !confirm("Swap .ini and .bak? Y/N")) return;
   cfg_path(ini, cfg_used, "mzpico.ini");
   cfg_path(bak, cfg_used, "mzpico.bak");
@@ -959,6 +1049,7 @@ static void config_restore(void) {
 static void config_defaults(void) {
   uint8_t st[4];
   uint8_t v = cfg_used ? cfg_used : (sd_present ? 1 : 2), r;
+  if (is_unsaved()) return;
   if (!confirm("Default settings? Y/N")) return;
   uc_cmd(cmdX_INIDEFAULT);
   uc_wstr(v == 1 ? "sd:" : "flash:");
@@ -968,8 +1059,8 @@ static void config_defaults(void) {
 }
 
 // ---- INICHECK 0xB3 (firmware 0.8.0+): the card test-parses the
-// mzpico.ini its next start will load and streams what is wrong with it,
-// errors first (the firmware's ini_check.hpp) ----
+// mzpico.ini its next start will load - with the unsaved changes - and
+// streams what is wrong with it, errors first (the firmware's ini_check.hpp) ----
 
 #define cmdX_INICHECK 0xB3
 #define CK_MAX 16                // the card sends at most 16
@@ -1066,9 +1157,9 @@ static void ck_count(void) {
   row(3, "", t);
 }
 
-// The list of problems. asking: "Restart anyway?" below it - Y, N/ESC, CR
-// takes the default (No with an error in the list); returns 1 = restart.
-// Else a cursor in it, CR opens the settings of the section and the check
+// The list of problems. asking (1 restart, 2 save): "Restart anyway?" below
+// it - Y, N/ESC, CR takes the default (No with an error in the list); returns
+// 1 = yes. Else a cursor in it, CR opens the settings of the section and the check
 // runs again; returns 0 = left, 1 = no problem any more, 2 = it failed
 static uint8_t ck_show(uint8_t asking) {
   char page[18];
@@ -1078,15 +1169,12 @@ static uint8_t ck_show(uint8_t asking) {
     row(2, "Problems in mzpico.ini", "");
     ck_count();
     if (asking) {
+      row(21, "", asking == 2 ? "Save anyway? Y/N" : "Restart anyway? Y/N");
       if (ck_err) {
         row(20, "", "The menu may not come back!");
         put_multi_attr_xy(PAGE_X, 20, ATTR_ERR, PAGE_W);
-        row(21, "", "Restart anyway? Y/N");
-        footer("Up/Dn scroll  Y restart  CR,N,ESC no");
-      } else {
-        row(21, "", "Restart anyway? Y/N");
-        footer("Up/Dn scroll  CR,Y restart  N,ESC no");
-      }
+        footer(asking == 2 ? "Up/Dn scroll  Y save  CR,N,ESC no" : "Up/Dn scroll  Y restart  CR,N,ESC no");
+      } else footer(asking == 2 ? "Up/Dn scroll  CR,Y save  N,ESC no" : "Up/Dn scroll  CR,Y restart  N,ESC no");
     } else footer("Up/Dn select  CR its settings  ESC");
     for (;;) {
       ck_draw(top, asking ? 0xFF : sel);
@@ -1134,6 +1222,43 @@ static void config_check(void) {
   outcome(r, "No problems found");
 }
 
+// Everything unsaved into mzpico.ini, after a look at what the card makes of
+// it. restart: a restart follows, and the question about problems says so.
+// 1 = saved; 0 = not (said), the changes are still there
+static uint8_t save_all(uint8_t restart) {
+  page_clear();
+  row(3, "", "Checking mzpico.ini...");
+  // a card that cannot check it must not keep anyone from saving
+  if (!ck_load() && ck_n) {
+    if (!ck_show(restart ? 1 : 2)) return 0;
+    page_clear();
+  }
+  row(3, "", "Saving...");
+  if (!draft_cmd(OP_SAVE, 0, "")) return 1;
+  row(3, "Not saved:", "");
+  row(4, "", error_description);
+  row(6, "", "The changes are still here.");
+  any_key();
+  return 0;
+}
+
+// ESC on the page list: 1 = Settings can be left. The card closes its draft
+// and takes back what was not saved
+static uint8_t leave(void) {
+  uint8_t k;
+  if (unsaved) {
+    page_clear();
+    row(3, "Unsaved changes", "");
+    row(5, "", "Save changes? Y/N");
+    footer("Y save   N discard   ESC back");
+    k = yn();
+    if (k == 2) return 0;
+    if (k == 1) { if (!save_all(0)) return 0; }
+  }
+  draft_cmd(OP_DISCARD, 1, "");
+  return 1;
+}
+
 // ~2 s at 3.5 MHz without touching any port: 5 x 54600 x 26 T-states
 static void delay_2s(void) __naked {
   __asm
@@ -1158,18 +1283,10 @@ _d2_inner:
 // the reads in between may be garbage. Then the boot menu is loaded from
 // it. If the screen freezes on a Deluxe board, RESET recovers (the card is
 // up by then: an ordinary soft reset).
-static void restart_card(void) {
+static void restart_now(void) {
   uint8_t st[4];
   uint8_t b[64];
   uint8_t count, tries;
-  if (!confirm("Restart the card? Y/N")) return;
-  // the ini the card will start with: problems are shown first. A card
-  // that cannot check it (older firmware) restarts as it always did
-  row(17, "", "Checking mzpico.ini...");
-  if (!ck_load() && ck_n) {
-    if (!ck_show(1)) return;
-    page_clear();
-  }
   if (get_card_info(b)) { outcome(1, ""); return; }
   count = b[0] >= 2 ? b[55] + 1 : 0;
   uc_cmd(cmdX_RESTART);
@@ -1193,6 +1310,18 @@ static void restart_card(void) {
   read_and_execute();
 }
 
+static void restart_card(void) {
+  if (!confirm("Restart the card? Y/N")) return;
+  // the ini the card will start with: problems are shown first. A card
+  // that cannot check it (older firmware) restarts as it always did
+  row(17, "", "Checking mzpico.ini...");
+  if (!ck_load() && ck_n) {
+    if (!ck_show(1)) return;
+    page_clear();
+  }
+  restart_now();
+}
+
 // CR on the Config page: the cursor moves into the page. Up/Down picks
 // an action, CR runs it (each asks Y/N), ESC returns to the page list.
 static void config_focus(void) {
@@ -1212,7 +1341,15 @@ static void config_focus(void) {
       else if (k == ACT_RESTORE) config_restore();
       else if (k == ACT_DEFAULTS) config_defaults();
       else if (k == ACT_CHECK) config_check();
-      else restart_card();
+      else if (k == ACT_SAVE) {
+        if (save_all(0)) { page_config(); outcome(0, "Saved"); sel = act_n - 1; }
+      } else if (k == ACT_SAVE_RS) {
+        if (confirm("Save and restart? Y/N")) {
+          if (save_all(1)) { page_clear(); restart_now(); }
+        }
+      } else if (k == ACT_DISCARD) {
+        if (confirm("Discard changes? Y/N")) { k = draft_cmd(OP_DISCARD, 0, ""); outcome(k, "Discarded"); sel = 0; }
+      } else restart_card();
       page_config();                   // files may have changed
     }
   }
@@ -1221,9 +1358,8 @@ static void config_focus(void) {
 // ---- Options page: every mzpico.ini setting ----
 // The card lists the sections of the loaded ini (form "ini"), the keys of
 // one section - its catalog's and the file's - (form "=<section>") and the
-// section types that can be added (form "types"). Changes are written to
-// the file at once; nothing takes effect before the card restarts (Config
-// page).
+// section types that can be added (form "types"). Nothing takes effect
+// before the changes are saved and the card restarts (Config page).
 
 // The keys of one section. focus: the row to start on, note: a first
 // message ("" = none)
@@ -1282,7 +1418,7 @@ static void options_focus(void) {
       // [pico_mgr] serves the menu itself and [sramdisk] boots @menu
       msg("Needed for the menu"); any_key();
     } else if (ask("Remove the section? Y/N")) {
-      if (set_config(CS(C_KEY), "*", "")) { msg(error_description); any_key(); }
+      if (change_key(CS(C_KEY), "*", "")) { msg(error_description); any_key(); }
     }
   }
 }
@@ -1290,7 +1426,7 @@ static void options_focus(void) {
 // ---- Sound page (Deluxe): PSG and beeper volume and stereo pan ----
 // The sliders are rows of the form "sound" (the psg/ctc sections of the
 // ini that this board runs); moving one plays at once (AUDIOSET), leaving
-// it saves the level into mzpico.ini.
+// it makes the level an unsaved change of the ini.
 
 #define cmdX_AUDIOSET 0xB0
 #define SND_BAR 13               // slider cells
@@ -1352,7 +1488,7 @@ static void page_sound(void) { form_page("sound"); }
 
 // The row with the cursor: cur holds its section, key, AUDIOSET control
 // (C_AUX), test channel (0-2 tone, 3 noise, 4 beeper) and PSG port
-static uint8_t snd_saved;        // its level as mzpico.ini has it
+static uint8_t snd_saved;        // its level as the card's ini (with the unsaved changes) has it
 
 static uint8_t audio_set(uint8_t v) {
   uint8_t st[4];
@@ -1364,15 +1500,15 @@ static uint8_t audio_set(uint8_t v) {
   return check_error(st);
 }
 
-// The level into mzpico.ini - once per row visit, not per key repeat.
-// 1 = not saved (the error is on MSG_Y, the level still pending)
+// The level into the card's ini - once per row visit, not per key repeat.
+// 1 = refused (the error is on MSG_Y, the level still pending)
 static uint8_t snd_save(FROW *r) {
   char num[4];
   if (r->num == snd_saved) return 0;
   dec(num, r->num);                    // 0-100: fits num[4]
-  if (set_config(CS(C_SEC), CS(C_KEY), num)) { row(MSG_Y, "", error_description); return 1; }
+  if (change_key(CS(C_SEC), CS(C_KEY), num)) { row(MSG_Y, "", error_description); return 1; }
   snd_saved = r->num;
-  row(MSG_Y, "", "Saved");
+  row(MSG_Y, "", unsaved ? "Changed, not saved yet" : "");
   return 0;
 }
 
@@ -1723,7 +1859,7 @@ static void zone_pick(void) {
   // the card keeps UTC: the shown time follows the new zone. A clock set
   // by hand was most likely set in the old zone - offer to keep its time
   if (clk_src == 1 && clock_read(od, ot)) clk_src = 0;
-  r = set_config("clock", "timezone", tz);
+  r = change_key("clock", "timezone", tz);
   row(21, "", r ? error_description : "Zone set");
   if (!r && clk_src == 1) {
     row(20, "", "Keep the time it showed? Y/N");
@@ -1748,8 +1884,8 @@ static void ntp_edit(void) {
   footer("CR ok   ESC cancel   SHIFT uppercase");
   if (!input_line(PAGE_X, 18, PAGE_W, v, sizeof(v))) return;
   if (!strcmp(v, clk_ntp)) return;          // unchanged: nothing written
-  r = set_config("clock", "ntp_server", v); // empty deletes the key
-  clock_msg(r ? error_description : "Saved: restart on Config");
+  r = change_key("clock", "ntp_server", v); // empty deletes the key
+  clock_msg(r ? error_description : "Set: save+restart on Config");
 }
 
 // CR on the Clock page: Up/Down picks an action, CR runs it, ESC back
@@ -1841,6 +1977,7 @@ void main(void) {
   for (;;) {
     k = wait_key();
     if (k == 0x1b) {                   // back to the boot menu
+      if (!leave()) { draw_page(sel); continue; }
       mount_entry("@menu");
       beep();                          // as the explorer's F5
       read_and_execute();

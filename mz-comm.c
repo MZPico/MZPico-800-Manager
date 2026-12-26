@@ -522,9 +522,11 @@ uint8_t fs_unlink(const char *path) { uc_cmd(cmdUNLINK); uc_wstr(path); return s
 #ifndef MZ_SETUP
 uint8_t fs_mkdir(const char *path)  { uc_cmd(cmdMKDIR);  uc_wstr(path); return simple_cmd_done(); }
 #endif
+#ifndef MZ_SETUP                 // it has its own (change_key)
 uint8_t set_config(const char *section, const char *key, const char *value) {
   uc_cmd(cmdX_SETCONFIG); uc_wstr(section); uc_wstr(key); uc_wstr(value); return simple_cmd_done();
 }
+#endif
 uint8_t copy_file(const char *src, const char *dst) {
   uc_cmd(cmdX_COPY); uc_wstr(src); uc_wstr(dst); return simple_cmd_done();
 }
