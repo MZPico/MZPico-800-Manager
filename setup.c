@@ -79,7 +79,7 @@ static uint8_t get_card_info(uint8_t *b) {
 #define K_CLOCK 5                // date, time, zone
 #define K_FORM 6
 #define K_EXIT 7                 // save, restart, leave
-#define MAX_PAGES 12             // Deluxe W has 10; a ROWS header has bits for 12
+#define MAX_PAGES 12             // Deluxe W has 12; a ROWS header has bits for 12
 typedef struct { uint8_t kind; char name[9]; } PAGE;     // 10 bytes, as sent
 static PAGE pages[MAX_PAGES];
 static uint8_t pages_n;
@@ -1290,9 +1290,10 @@ static uint8_t card_back(uint8_t count, uint8_t *b) {
   return 1;
 }
 
-// CR on "Install" of the page "update": the card arms the update, the restart
+// CR on "Install" of the page "Update": the card arms the update, the restart
 // runs it. The card is away for its length, then the new firmware (or the old
-// one, if it changed nothing) answers; its Card page says which it is
+// one, if it changed nothing) answers; its Card page says which it is, and the
+// boot menu follows
 static void fw_install(const char *page) {
   uint8_t st[4];
   uint8_t b[64];
@@ -1335,6 +1336,8 @@ static void fw_install(const char *page) {
   if (!mount_entry("@menu")) read_and_execute();
   row(MSG_Y + 1, "", "Press RESET");
   any_key();
+  page_clear();                        // the Card page's rows are loaded: back to this page's
+  form_load(page);
 }
 
 static void restart_card(void) {
@@ -1958,7 +1961,7 @@ static void clock_focus(void) {
 static void draw_page(uint8_t i) {
   uint8_t id = pages[i].kind;
   const char *keys = "Up/Dn page   CR enter   ESC exit page";
-  if (id == K_CARD) { page_card(); keys = "Up/Dn page CR update R refresh ESC exit"; }
+  if (id == K_CARD) { page_card(); keys = "Up/Dn page   R refresh   ESC exit page"; }
   else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn  CR network  A advanced  ESC"; }
   else if (id == K_SOUND) page_sound();
   else if (id == K_CLOCK) page_clock();
@@ -2022,7 +2025,6 @@ void main(void) {
     if (id == K_WIFI && (k == 'A' || k == 'a')) { form_open("net"); draw_page(sel); continue; }
     if (k != 0x0d && k != 0x0a) continue;
     if (id == K_WIFI) wifi_change();
-    else if (id == K_CARD) form_open("update");
     else if (id == K_SOUND) sound_focus();
     else if (id == K_EXIT) act_focus();
     else if (id == K_CLOCK) clock_focus();
