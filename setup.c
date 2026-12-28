@@ -467,9 +467,15 @@ static uint8_t form_browse(const char *page, const char *keys) {
 // SET for the row `key` of cur's section; shows the card's message, loads
 // the rows again and follows the row. Nonzero: nothing was written
 static uint8_t form_set(const char *page, uint8_t act, const char *key, const char *val) {
-  if (form_cmd(OP_SET, act, page, CS(C_SEC), key, val)) { msg(error_description); return 1; }
-  uc_read(res, sizeof(res));
-  msg(RS(R_MSG));
+  for (;;) {
+    if (form_cmd(OP_SET, act, page, CS(C_SEC), key, val)) { msg(error_description); return 1; }
+    uc_read(res, sizeof(res));
+    msg(RS(R_MSG));
+    if (res[0] != 2) break;
+    // not finished (a file being checked): again, with "+". ESC gives it up
+    val = "+";
+    if (inkey() == 0x1b) val = "";
+  }
   if (res[0]) return 1;
   if (form_load(page)) {
     // the change is made, but which page has it now came with the rows: a bit
@@ -725,6 +731,8 @@ static uint8_t pick_file(char *v) {
 static void form_run(const char *page);
 static void all_settings(void);
 static void config_check(const char *page);
+static void fw_install(const char *page);
+static void val3(char *o, uint8_t v);
 
 // A list page of settings on its own: the cursor in it until ESC. "ini" is
 // the every-key editor, whose rows are whole sections
@@ -757,6 +765,7 @@ static void form_edit(const char *page) {
   if (w == W_ADD) { form_add(page); return; }
   if (w == W_ACTION) {
     if (!strcmp(CS(C_KEY), "check")) { config_check(page); return; }
+    if (!strcmp(CS(C_KEY), "install")) { fw_install(page); return; }
     // whole settings into the unsaved changes; its question, if there is one
     if (CS(C_EDIT)[0]) { if (!ask(CS(C_EDIT))) return; }
     if (!form_set(page, A_SET, CS(C_KEY), "")) loaded = unsaved;
@@ -1257,6 +1266,67 @@ static void restart_now(void) {
   }
   beep();
   read_and_execute();
+}
+
+// Is the card of restart `count` there? Asked while no card may be answering:
+// a floating bus reads as anything, 0xFF ("in progress") above all, so no
+// check_error here, which would wait for the end of it
+static uint8_t card_back(uint8_t count, uint8_t *b) {
+  uint8_t st[4];
+  uc_cmd(cmdX_CARDINFO);
+  uc_status4(st);
+  if (st[0] & (UC_ST_INPROG | UC_ST_ERROR)) return 0;
+  if (!(st[0] & UC_ST_OUTPUT) || st[2] < 64) return 0;
+  uc_read(b, 64);
+  if (b[0] < 2 || b[55] != count) return 0;
+  return 1;
+}
+
+// CR on "Install" of the page "update": the card arms the update, the restart
+// runs it. The card is away for its length, then the new firmware (or the old
+// one, if it changed nothing) answers; its Card page says which it is
+static void fw_install(const char *page) {
+  uint8_t st[4];
+  uint8_t b[64];
+  char t[4];
+  uint8_t count, sec;
+  if (!ask(CS(C_EDIT))) return;
+  if (get_card_info(b)) { msg(error_description); return; }
+  // two steps: for "count = b[55] + 1" sccz80 reads b[57]
+  count = b[55];
+  count++;
+  if (form_cmd(OP_SET, A_SET, page, "", "install", "")) { msg(error_description); return; }
+  uc_read(res, sizeof(res));
+  if (res[0]) { msg(RS(R_MSG)); return; }
+  uc_cmd(cmdX_RESTART);
+  uc_status4(st);
+  if (check_error(st)) { msg(error_description); return; }
+  page_clear();
+  row(4, "", "Updating the firmware");
+  row(6, "", "DO NOT SWITCH OFF");
+  row(8, "", "This can take a minute.");
+  footer("please wait");
+  for (sec = 2; sec <= 120; sec += 2) {
+    delay_2s();
+    val3(t, sec);
+    row(10, "Seconds ", t);
+    if (sec > 4) { if (card_back(count, b)) break; }
+  }
+  if (sec > 120) {
+    row(12, "", "The card does not answer.");
+    row(13, "", "Press RESET. If no boot menu");
+    row(14, "", "comes, install the firmware");
+    row(15, "", "from a PC, over USB.");
+    any_key();
+    return;
+  }
+  beep();
+  form_page("card");
+  footer("any key: boot menu");
+  wait_key();
+  if (!mount_entry("@menu")) read_and_execute();
+  row(MSG_Y + 1, "", "Press RESET");
+  any_key();
 }
 
 static void restart_card(void) {
@@ -1880,7 +1950,7 @@ static void clock_focus(void) {
 static void draw_page(uint8_t i) {
   uint8_t id = pages[i].kind;
   const char *keys = "Up/Dn page   CR enter   ESC exit page";
-  if (id == K_CARD) { page_card(); keys = "Up/Dn page   R refresh   ESC exit page"; }
+  if (id == K_CARD) { page_card(); keys = "Up/Dn page CR update R refresh ESC exit"; }
   else if (id == K_WIFI) { page_wifi(); keys = "Up/Dn  CR network  A advanced  ESC"; }
   else if (id == K_SOUND) page_sound();
   else if (id == K_CLOCK) page_clock();
@@ -1939,11 +2009,12 @@ void main(void) {
     if (k == 0x12 && sel) { sel--; draw_list(sel); draw_page(sel); continue; }
     if (k == 0x11 && sel + 1 < pages_n) { sel++; draw_list(sel); draw_page(sel); continue; }
     id = pages[sel].kind;
-    if (id == K_CARD) { if (k == 'R' || k == 'r') draw_page(sel); continue; }
+    if (id == K_CARD && (k == 'R' || k == 'r')) { draw_page(sel); continue; }
     // the WiFi page's advanced settings (the NET relay): a form of the card
     if (id == K_WIFI && (k == 'A' || k == 'a')) { form_open("net"); draw_page(sel); continue; }
     if (k != 0x0d && k != 0x0a) continue;
     if (id == K_WIFI) wifi_change();
+    else if (id == K_CARD) form_open("update");
     else if (id == K_SOUND) sound_focus();
     else if (id == K_EXIT) act_focus();
     else if (id == K_CLOCK) clock_focus();
