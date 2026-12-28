@@ -467,14 +467,22 @@ static uint8_t form_browse(const char *page, const char *keys) {
 // SET for the row `key` of cur's section; shows the card's message, loads
 // the rows again and follows the row. Nonzero: nothing was written
 static uint8_t form_set(const char *page, uint8_t act, const char *key, const char *val) {
+  char said[30];
+  uint8_t i;
+  said[0] = 1;                         // no message: the first one is shown, an empty one too
+  said[1] = 0;
   for (;;) {
     if (form_cmd(OP_SET, act, page, CS(C_SEC), key, val)) { msg(error_description); return 1; }
     uc_read(res, sizeof(res));
-    msg(RS(R_MSG));
+    // the same text drawn again and again would flicker
+    if (strcmp(said, RS(R_MSG))) { strcpy(said, RS(R_MSG)); msg(said); }
     if (res[0] != 2) break;
-    // not finished (a file being checked): again, with "+". ESC gives it up
+    // not finished (a file being checked, files being received): again, with
+    // "+". ESC gives it up. inkey() needs some ten looks at the keyboard to
+    // believe a key: with one per round a short press would be missed
+    if (val[0] != '+') footer("ESC stop");
     val = "+";
-    if (inkey() == 0x1b) val = "";
+    for (i = 0; i < 12; i++) if (inkey() == 0x1b) val = "";
   }
   if (res[0]) return 1;
   if (form_load(page)) {
