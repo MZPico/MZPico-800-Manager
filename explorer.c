@@ -1011,9 +1011,10 @@ void explorer_poll(void) {
   if (key_shift != footer_shifted) draw_footer(key_shift);
   char c;
   char attr;
+  if ((menu_poll & (IDLE_EVERY - 1)) == 0 && menu_poll) uc_idle();
   if (menu_poll == 250) {              // inkey() scans are ~0.5 ms: 8 Hz status, 4 Hz blink
     menu_poll = 0;
-    wifi_status = get_wifi_status();
+    wifi_status = uc_idle();           // the WiFi state, and the card's chance to work for the web
     c = 0xb5;
     attr = 0xe1;
     switch(wifi_status) {

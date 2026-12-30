@@ -299,9 +299,15 @@ void display_menu(void) {
 
 void execute_action_loop(void) {
   char c;
+  uint8_t idle;
 
+  idle = 0;
   while (1) {
-    if ((c = inkey())) {
+    // nothing pressed: ask the card whether it has work (the web interface)
+    if (!(c = inkey())) {
+      idle++;
+      if (idle == IDLE_EVERY) { idle = 0; uc_idle(); }
+    } else {
       for (int i = 0; menu[i].key != 0x00; i++) {
         if (menu[i].key == c) {
           if (menu[i].enabled == NULL || menu[i].enabled()) {
