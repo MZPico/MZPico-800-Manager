@@ -1015,10 +1015,11 @@ void explorer_poll(void) {
   if (menu_poll == 250) {              // inkey() scans are ~0.5 ms: 8 Hz status, 4 Hz blink
     menu_poll = 0;
     // the WiFi state, and the card's chance to work for the web. 0xFF: the
-    // card is busy with a cloud transfer - the icon stays as it is (a blank
-    // would look like a lost connection and list the volumes again after it)
+    // card refused it - busy with a cloud transfer, or a firmware without
+    // the command: then as before, by WIFISTATUS (which waits out a transfer)
     c = uc_idle();
-    if ((uint8_t)c != 0xFF) wifi_status = c;
+    if ((uint8_t)c == 0xFF) c = get_wifi_status();
+    wifi_status = c;
     c = 0xb5;
     attr = 0xe1;
     switch(wifi_status) {
