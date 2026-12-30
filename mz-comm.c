@@ -205,6 +205,7 @@ uint8_t check_error(uint8_t *st) {
     case 5: strcpy(error_description, "Device busy"); break;
     case 6: strncpy(error_description, fatfs_text(st[3]), ERROR_DESCRIPTION_LN - 1); break;
     case 7: strncpy(error_description, cloud_text(st[3]), ERROR_DESCRIPTION_LN - 1); break;
+    case 8: strcpy(error_description, "Setup is open in a browser"); break;
     default: {                          // "Error %d/%d" (no printf: see dec3 in explorer.c)
       char *o;
       strcpy(error_description, "Error ");
