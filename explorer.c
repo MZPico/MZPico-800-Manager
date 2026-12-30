@@ -742,7 +742,7 @@ void show_recent(void) {
     n++;
   }
   if (!n) info_line(7, "", "nothing launched yet");
-  k = wait_key();
+  k = wait_key_idle();          // the list is in memory: nothing is under way with the card
   overlay_close();
   if (k >= '1' && k < '1' + n) {
     char full[REC_LN];
@@ -1011,9 +1011,15 @@ void explorer_poll(void) {
   if (key_shift != footer_shifted) draw_footer(key_shift);
   char c;
   char attr;
+  if ((menu_poll & (IDLE_EVERY - 1)) == 0 && menu_poll) uc_idle();
   if (menu_poll == 250) {              // inkey() scans are ~0.5 ms: 8 Hz status, 4 Hz blink
     menu_poll = 0;
-    wifi_status = get_wifi_status();
+    // the WiFi state, and the card's chance to work for the web. 0xFF: the
+    // card refused it - busy with a cloud transfer, or a firmware without
+    // the command: then as before, by WIFISTATUS (which waits out a transfer)
+    c = uc_idle();
+    if ((uint8_t)c == 0xFF) c = get_wifi_status();
+    wifi_status = c;
     c = 0xb5;
     attr = 0xe1;
     switch(wifi_status) {

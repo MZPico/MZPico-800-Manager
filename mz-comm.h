@@ -34,6 +34,7 @@
 #define cmdX_LISTVOL    0x90
 #define cmdX_GETCONFIG  0x92
 #define cmdX_WIFISTATUS 0x93
+#define cmdX_IDLE 0xB4
 #define cmdX_INFO       0x95
 #define cmdX_SETSORT    0x96
 #define cmdX_SERVEDSUM  0x97
@@ -115,6 +116,15 @@ uint8_t copy_file(const char *src, const char *dst);   // device-side copy (clou
 uint8_t list_dev(uint16_t *entries_cnt, DEV_ENTRY *entries);
 uint8_t get_config(const char *section, uint16_t *entries_cnt, ConfigEntry *entries);
 uint8_t get_wifi_status(void);
+// "Anything to do?": sent while a program waits for a key. The card works
+// for the web interface only inside this command (firmware web_job.hpp).
+// Returns the WiFi state as get_wifi_status does, 0xFF when the command fails.
+uint8_t uc_idle(void);
+// wait_key() that asks the card every IDLE_EVERY looks at the keyboard. Only
+// where nothing is under way with the card: no stream half read, no file a
+// loader is about to read.
+uint8_t wait_key_idle(void);
+#define IDLE_EVERY 32             // inkey() is ~0.5-1 ms: some 30-60 polls a second
 uint8_t get_wifi_ip(uint8_t *ip);
 uint8_t wifi_ip_text(char *out);                    // "a.b.c.d" (16 bytes); nonzero = not connected
 #ifdef MZ_SETUP

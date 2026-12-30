@@ -455,7 +455,7 @@ static uint8_t form_browse(const char *page, const char *keys) {
     else if (keys) footer(keys);
     else if (cur[C_WIDGET] == W_ACTION) footer("Up/Dn select   CR do it   ESC back");
     else footer("Up/Dn  CR edit  DEL default  ESC");
-    k = wait_key();
+    k = wait_key_idle();
     if (k == 0x12 && f_sel) { f_sel--; msg(""); continue; }
     if (k == 0x11 && f_sel + 1 < rows_n) { f_sel++; msg(""); continue; }
     if (k == 0x1b) return k;
@@ -1943,7 +1943,7 @@ static void clock_focus(void) {
     if (sel >= clk_act_n) sel = clk_act_n - 1;
     clock_actions(sel);
     footer("Up/Dn select   CR do it   ESC back");
-    k = wait_key();
+    k = wait_key_idle();
     if (k == 0x1b) return;
     if (k == 0x12 && sel) sel--;
     else if (k == 0x11 && sel + 1 < clk_act_n) sel++;
@@ -2010,7 +2010,7 @@ void main(void) {
   draw_list(sel);
   draw_page(sel);
   for (;;) {
-    k = wait_key();
+    k = wait_key_idle();
     if (k == 0x1b) {                   // to the Exit page (the last one), no further
       if (sel + 1 == pages_n) continue;
       sel = pages_n - 1;

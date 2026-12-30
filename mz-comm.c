@@ -363,6 +363,31 @@ uint8_t get_wifi_status(void) {
   return wifi_read(&b, 1);
 }
 
+uint8_t uc_idle(void) {
+  uint8_t st[4];
+  uint8_t b[2];
+
+  uc_cmd(cmdX_IDLE);
+  uc_status4(st);
+  if ((st[0] & UC_ST_ERROR) || !(st[0] & UC_ST_OUTPUT) || st[2] < 2) return 0xFF;
+  uc_read(b, 2);
+  return b[0];
+}
+
+uint8_t wait_key_idle(void) {
+  uint8_t k;
+  uint8_t n;
+
+  n = 0;
+  key_release();
+  for (;;) {
+    k = inkey();
+    if (k) return k;
+    n++;
+    if (n == IDLE_EVERY) { n = 0; uc_idle(); }
+  }
+}
+
 #ifdef MZ_SETUP                  // the WiFi page
 // The card's IPv4 address; returns 0 and fills ip[4] when connected
 uint8_t get_wifi_ip(uint8_t *ip) {
