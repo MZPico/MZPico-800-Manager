@@ -742,7 +742,7 @@ void show_recent(void) {
     n++;
   }
   if (!n) info_line(7, "", "nothing launched yet");
-  k = wait_key();
+  k = wait_key_idle();          // the list is in memory: nothing is under way with the card
   overlay_close();
   if (k >= '1' && k < '1' + n) {
     char full[REC_LN];

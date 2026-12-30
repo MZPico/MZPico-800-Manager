@@ -1943,7 +1943,7 @@ static void clock_focus(void) {
     if (sel >= clk_act_n) sel = clk_act_n - 1;
     clock_actions(sel);
     footer("Up/Dn select   CR do it   ESC back");
-    k = wait_key();
+    k = wait_key_idle();
     if (k == 0x1b) return;
     if (k == 0x12 && sel) sel--;
     else if (k == 0x11 && sel + 1 < clk_act_n) sel++;
