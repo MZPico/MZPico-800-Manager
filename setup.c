@@ -1980,8 +1980,14 @@ static void draw_list(uint8_t sel) {
   stars();
 }
 
+// The card refused the page list (Setup is open in a browser, or no answer):
+// Card and Exit only. Every key then asks again, so that Setup comes back by
+// itself once the card lets it
+static uint8_t pages_fallback;
+
 static void build_pages(void) {
   pages_n = 0;
+  pages_fallback = 0;
   if (!form_cmd(OP_PAGES, 0, "", "", "", "")) {
     while ((form_st & UC_ST_STREAM) && pages_n < MAX_PAGES) {
       uc_read((uint8_t *)&pages[pages_n++], sizeof(PAGE));
@@ -1989,6 +1995,7 @@ static void build_pages(void) {
     }
   }
   if (!pages_n) {                      // no answer: the Card page says why
+    pages_fallback = 1;
     pages[0].kind = K_CARD;
     strcpy(pages[0].name, "Card");
     pages[1].kind = K_EXIT;            // the way out
@@ -2011,6 +2018,14 @@ void main(void) {
   draw_page(sel);
   for (;;) {
     k = wait_key_idle();
+    if (pages_fallback) {
+      build_pages();
+      if (!pages_fallback) {             // the card lets Setup in again: from the top
+        sel = 0;
+        draw_list(sel); draw_page(sel);
+        continue;
+      }
+    }
     if (k == 0x1b) {                   // to the Exit page (the last one), no further
       if (sel + 1 == pages_n) continue;
       sel = pages_n - 1;
