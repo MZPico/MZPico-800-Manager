@@ -851,7 +851,7 @@ static void page_wifi(void) {
   row(4, "State    ", st <= WIFI_STATUS_ERROR ? wifi_state_text[st] : "-");
   if (wifi_ip_text(line)) strcpy(line, "-");
   row(5, "IP       ", line);
-  if (st == WIFI_STATUS_CONNECTED) row(6, "REST API ", "port 8080");
+  if (st == WIFI_STATUS_CONNECTED) row(6, "Web      ", "port 80");
 }
 
 // Signal as four bars: -55 dBm and up = 4, -65 = 3, -75 = 2, else 1
